@@ -1,6 +1,6 @@
 # CabalSpy SDK — KOL and smart money wallet tracking API
 
-Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, Base, BNB Chain, Ethereum and Robinhood Chain**.
+Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
 
 Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Full v1 REST coverage plus seven WebSocket streams.
 
@@ -103,6 +103,7 @@ rt.subscribe({ stream: 'call', blockchain: 'solana', tiers: ['good'] }); // or o
 | Base | `base` | ETH | `kol`, `smart` |
 | Ethereum | `eth` | ETH | `kol`, `smart` |
 | Robinhood Chain | `rh` | ETH | `kol`, `smart` |
+| Elysium | `elysium` | HYPE | `kol`, `smart` |
 
 ### KOL tracking API for Solana
 

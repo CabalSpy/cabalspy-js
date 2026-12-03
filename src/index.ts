@@ -2,7 +2,7 @@
  * CabalSpy SDK — multichain KOL, smart money and whale wallet tracking.
  *
  * Covers the full v1 REST API and the realtime gateway.
- * Chains: solana, bnb, base, eth, rh (Robinhood Chain).
+ * Chains: solana, bnb, base, eth, rh (Robinhood Chain), elysium (Hyperliquid L2).
  *
  * Auth: Authorization: Bearer <API_KEY> (or ?api_key=).
  * Every authenticated request costs 10 credits.
@@ -15,7 +15,7 @@
 //  CHAINS AND TYPES
 // ═══════════════════════════════════════════════════════════════════════════
 
-export const CHAINS = ['solana', 'bnb', 'base', 'eth', 'rh'] as const;
+export const CHAINS = ['solana', 'bnb', 'base', 'eth', 'rh', 'elysium'] as const;
 export type Chain = (typeof CHAINS)[number];
 
 /** Wallet types per chain. Mirrors CHAIN_REGISTRY.wallet_types on the server. */
@@ -25,6 +25,7 @@ export interface WalletTypesByChain {
   base: 'kol' | 'smart';
   eth: 'kol' | 'smart';
   rh: 'kol' | 'smart';
+  elysium: 'kol' | 'smart';
 }
 
 /** The wallet types a given chain actually supports, enforced at compile time. */
@@ -32,7 +33,7 @@ export type WalletTypeFor<C extends Chain> = WalletTypesByChain[C];
 export type WalletType = WalletTypesByChain[Chain];
 
 export type Period = '6h' | '1d' | '7d' | '30d';
-export type Currency = 'SOL' | 'BNB' | 'ETH';
+export type Currency = 'SOL' | 'BNB' | 'ETH' | 'HYPE';
 
 export const WALLET_TYPES_BY_CHAIN: Record<Chain, readonly WalletType[]> = {
   solana: ['kol', 'smart', 'whale'],
@@ -40,6 +41,7 @@ export const WALLET_TYPES_BY_CHAIN: Record<Chain, readonly WalletType[]> = {
   base: ['kol', 'smart'],
   eth: ['kol', 'smart'],
   rh: ['kol', 'smart'],
+  elysium: ['kol', 'smart'],
 };
 
 export const CURRENCY_BY_CHAIN: Record<Chain, Currency> = {
@@ -48,6 +50,7 @@ export const CURRENCY_BY_CHAIN: Record<Chain, Currency> = {
   base: 'ETH',
   eth: 'ETH',
   rh: 'ETH',
+  elysium: 'HYPE',
 };
 
 /**
@@ -324,7 +327,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.5.1';
+const SDK_VERSION = '0.6.0';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
