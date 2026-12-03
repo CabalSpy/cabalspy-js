@@ -2,7 +2,7 @@
 
 Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, Base, BNB Chain, Ethereum and Robinhood Chain**.
 
-Track what Key Opinion Leaders, smart money wallets and whales are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Full v1 REST coverage plus seven WebSocket streams.
+Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Full v1 REST coverage plus seven WebSocket streams.
 
 ```bash
 npm install cabalspy
@@ -129,12 +129,12 @@ BNB Chain carries `kol` and `smart` wallets, denominated in BNB.
 await client.wallets.leaderboard({ blockchain: 'bnb', type: 'kol', period: '7d' });
 ```
 
-### KOL tracking API for Ethereum
+### KOL and smart money tracking API for Ethereum
 
-Ethereum mainnet carries `kol` wallets only. Smart money signals are unavailable on this chain.
+Ethereum mainnet carries `kol` and `smart` wallets, denominated in ETH.
 
 ```ts
-await client.wallets.list({ blockchain: 'eth', type: 'kol' });
+await client.wallets.list({ blockchain: 'eth', type: 'smart' });
 ```
 
 ### KOL tracking API for Robinhood Chain
@@ -230,7 +230,6 @@ Windows accept `seconds`, `minutes` or `hours`; values above the cap are clamped
 - Signal modes: `cluster`, `entry`, `exit`
 - Analytics modes: `volume_trend`, `most_traded`, `win_rate`, `top_performers`
 - History windows: `7`, `30`, `90`, `all`
-- Smart money is unavailable on `eth` (no smart feed)
 
 Setting any gated filter (`kol`, `smart`, `kol_min_buy`, `kol_exit`, `include_wallets`, `min_win_rate`,
 `min_token_age`, …) switches the server into gated mode with an AND gate across types.

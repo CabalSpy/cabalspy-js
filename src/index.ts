@@ -23,7 +23,7 @@ export interface WalletTypesByChain {
   solana: 'kol' | 'smart' | 'whale';
   bnb: 'kol' | 'smart';
   base: 'kol' | 'smart';
-  eth: 'kol';
+  eth: 'kol' | 'smart';
   rh: 'kol' | 'smart';
 }
 
@@ -38,7 +38,7 @@ export const WALLET_TYPES_BY_CHAIN: Record<Chain, readonly WalletType[]> = {
   solana: ['kol', 'smart', 'whale'],
   bnb: ['kol', 'smart'],
   base: ['kol', 'smart'],
-  eth: ['kol'],
+  eth: ['kol', 'smart'],
   rh: ['kol', 'smart'],
 };
 
@@ -324,7 +324,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.5.0';
+const SDK_VERSION = '0.5.1';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
@@ -763,7 +763,7 @@ export const BATCH_MAX_ADDRESSES = 100;
 /**
  * Every wallet endpoint. `type` is bound to the chain through WalletTypeFor<C>,
  * so client.wallets.list({ blockchain: 'eth', type: 'whale' }) is a compile
- * error, because eth only has kol wallets.
+ * error, because whale wallets exist on solana only.
  */
 export class WalletsResource extends Resource {
   /** GET /v1/wallets — every tracked wallet for one chain and wallet type. */
@@ -1119,7 +1119,6 @@ export interface SignalsHistoryParams<C extends Chain = Chain> {
 export class SignalsResource extends Resource {
   /**
    * GET /v1/signals — live clusters, entries and exits.
-   * smart is unavailable on eth, which has no smart money feed.
    */
   list<C extends Chain>(params: SignalsParams<C> & SignalGatedFilters): Promise<SignalsResponse<ClusterSignal>> {
     assertChainType(params.blockchain, params.type);
@@ -1900,13 +1899,6 @@ function validateSubscription(sub: Subscription): void {
         allowed: [...WALLET_TYPES_BY_CHAIN[chain]],
       });
     }
-  }
-
-  if (sub.stream === 'signal' && s.smart && chain === 'eth') {
-    throw new BadRequestError('Smart money signals are not available on eth, kol only', {
-      code: 'invalid_parameter',
-      parameter: 'smart',
-    });
   }
 
   if (sub.stream === 'balance' && !s.wallet) {
