@@ -101,7 +101,7 @@ rt.subscribe({ stream: 'call', blockchain: 'solana', tiers: ['good'] }); // or o
 | Solana | `solana` | SOL | `kol`, `smart`, `whale` |
 | BNB Chain | `bnb` | BNB | `kol`, `smart` |
 | Base | `base` | ETH | `kol`, `smart` |
-| Ethereum | `eth` | ETH | `kol` |
+| Ethereum | `eth` | ETH | `kol`, `smart` |
 | Robinhood Chain | `rh` | ETH | `kol`, `smart` |
 
 ### KOL tracking API for Solana
@@ -149,7 +149,7 @@ The wallet type is bound to the chain at the type level, so invalid combinations
 
 ```ts
 client.wallets.list({ blockchain: 'eth', type: 'whale' });
-//                                       ~~~~ Type '"whale"' is not assignable to type '"kol"'
+//                                       ~~~~ Type '"whale"' is not assignable to type '"kol" | "smart"'
 ```
 
 > **Market cap availability differs between REST and websocket.**
