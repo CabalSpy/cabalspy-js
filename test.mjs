@@ -406,3 +406,33 @@ test('the deployer stream defaults to every chain, validates filters and dispatc
   assert.equal(sent.at(-1).blockchain, '*');
   rt.close();
 });
+
+test('listSubscriptions replies arrive as ack, also per stream', async () => {
+  const sent = [];
+  let socket;
+  class FakeWS {
+    constructor() {
+      socket = this;
+      this.readyState = 1;
+      queueMicrotask(() => this.onopen?.({}));
+    }
+    send(m) { sent.push(JSON.parse(m)); }
+    close() {}
+  }
+  const rt = new CabalSpyRealtime('wss://x', 'k', { WebSocketImpl: FakeWS, pingInterval: 0, reconnect: false });
+  const acks = [];
+  rt.on('ack', (a) => acks.push(a));
+  await rt.connect();
+
+  rt.listSubscriptions();
+  assert.deepEqual(sent.at(-1), { op: 'subscriptions' });
+  rt.listSubscriptions('deployer');
+  assert.deepEqual(sent.at(-1), { op: 'subscriptions', stream: 'deployer' });
+
+  socket.onmessage({ data: JSON.stringify({ success: true, type: 'subscriptions', subscriptions: ['tx.solana.kol'], count: 1 }) });
+  socket.onmessage({ data: JSON.stringify({ success: true, type: 'deployer_subscriptions', subscriptions: [{ channel: 'deployer.solana', min_tier: 'good' }] }) });
+  assert.equal(acks.length, 2);
+  assert.equal(acks[0].type, 'subscriptions');
+  assert.equal(acks[1].subscriptions[0].channel, 'deployer.solana');
+  rt.close();
+});

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 — 2026-12-15
+
+- Fix: the reply to `listSubscriptions()` now arrives as `'ack'`, as documented. Before, the SDK dropped it.
+- `listSubscriptions(stream?)` takes an optional stream (`'deployer'`, `'signal'`, `'bundle'`, `'holder'`, `'call'`, `'marketcap'`) to list that stream's subscriptions with their filters.
+
 ## 0.7.0 — 2026-12-15
 
 Token deployers on solana, bnb, base, eth and rh.

@@ -327,7 +327,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.7.0';
+const SDK_VERSION = '0.7.1';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
@@ -2090,7 +2090,11 @@ export interface GatewayAck {
   filters?: unknown;
   warnings?: string[];
   message?: string;
-  subscriptions?: string[];
+  /** Reply to listSubscriptions(): channel names for the core streams, filter objects for signal, bundle, holder, call and deployer. */
+  subscriptions?: Array<string | Record<string, unknown>>;
+  /** Reply to listSubscriptions('marketcap'). */
+  tokens?: string[];
+  count?: number;
 }
 
 /**
@@ -2366,7 +2370,12 @@ export class CabalSpyRealtime {
           this.emit(event, msg);
           return;
         }
-        if (type === 'subscribed' || type === 'unsubscribed' || type === 'connected') {
+        if (
+          type === 'subscribed' ||
+          type === 'unsubscribed' ||
+          type === 'connected' ||
+          (type !== null && /(^|_)subscriptions$/.test(type))
+        ) {
           this.emit('ack', msg as unknown as GatewayAck);
           return;
         }
@@ -2479,9 +2488,14 @@ export class CabalSpyRealtime {
     return this;
   }
 
-  /** Asks the server for its list of subscriptions. The reply arrives as 'ack'. */
-  listSubscriptions(): this {
-    this.send({ op: 'subscriptions' });
+  /**
+   * Asks the server for its list of subscriptions. The reply arrives as 'ack'
+   * (type 'subscriptions', or e.g. 'deployer_subscriptions' when a stream is given).
+   * Without a stream the server lists the tx, count and balance channels; signal,
+   * bundle, holder, call and deployer subscriptions are listed per stream.
+   */
+  listSubscriptions(stream?: StreamName | 'marketcap'): this {
+    this.send(stream ? { op: 'subscriptions', stream } : { op: 'subscriptions' });
     return this;
   }
 
