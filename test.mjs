@@ -234,3 +234,175 @@ test('tokens.holders() passes cursor', async () => {
   assert.equal(url.pathname, '/v1/tokens/holders');
   assert.equal(url.searchParams.get('cursor'), 'h1');
 });
+
+const META = { request_id: 'r1', cached: false, cache_age_seconds: 0, version: 'v1', timestamp: '' };
+const envelope = (data, pagination) => ({ success: true, data, ...(pagination ? { pagination } : {}), meta: META });
+const W = 'AFzqFnDeployerWallet';
+
+test('deployers.profile() calls /v1/deployers/profile', async () => {
+  const fetch = mockFetch({ body: envelope({ wallet: W, quality: { tier: 'elite', confidence: 'high', reasons: [] } }) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const p = await client.deployers.profile({ blockchain: 'solana', address: W });
+  assert.equal(p.quality.tier, 'elite');
+  const url = new URL(fetch.calls[0].url);
+  assert.equal(url.pathname, '/v1/deployers/profile');
+  assert.equal(url.searchParams.get('blockchain'), 'solana');
+  assert.equal(url.searchParams.get('address'), W);
+  assert.equal(fetch.calls[0].init.headers.Authorization, 'Bearer k');
+});
+
+test('deployers reject elysium and unknown filters before any request', () => {
+  const fetch = mockFetch({ body: envelope({}) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  assert.throws(() => client.deployers.profile({ blockchain: 'elysium', address: W }), (err) => err.parameter === 'blockchain');
+  assert.throws(() => client.deployers.tokensRaw({ blockchain: 'bnb', address: W, status: 'rugged' }), (err) => err.parameter === 'status');
+  assert.throws(() => client.deployers.activity({ blockchain: 'base', address: W, types: ['dev_sell', 'nope'] }), (err) => err.parameter === 'types');
+  assert.throws(() => client.deployers.leaderboard({ blockchain: 'eth', sort: 'pnl' }), (err) => err.parameter === 'sort');
+  assert.throws(() => client.deployers.leaderboard({ blockchain: 'eth', tier: ['elite', 'legendary'] }), (err) => err.parameter === 'tier');
+  assert.throws(() => client.deployers.feed({ blockchain: 'rh', min_tier: 'unrated' }), (err) => err.parameter === 'min_tier');
+  assert.throws(() => client.tokens.deployer({ blockchain: 'elysium', mint: 'm' }), (err) => err.parameter === 'blockchain');
+  assert.equal(fetch.calls.length, 0);
+});
+
+test('deployers.tokens() passes status, limit and cursor', async () => {
+  const fetch = mockFetch({ body: envelope({ wallet: W, tokens: [{ mint: 't1' }] }, { limit: 20, has_more: false, next_cursor: null }) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const res = await client.deployers.tokens({ blockchain: 'solana', address: W, status: 'migrated', limit: 20, cursor: 'c0' });
+  assert.equal(res.tokens[0].mint, 't1');
+  const url = new URL(fetch.calls[0].url);
+  assert.equal(url.pathname, '/v1/deployers/tokens');
+  assert.equal(url.searchParams.get('status'), 'migrated');
+  assert.equal(url.searchParams.get('limit'), '20');
+  assert.equal(url.searchParams.get('cursor'), 'c0');
+});
+
+test('deployers.iterateTokens() follows next_cursor and yields tokens', async () => {
+  const fetch = mockFetch(
+    { body: envelope({ tokens: [{ mint: 't1' }, { mint: 't2' }] }, { limit: 2, has_more: true, next_cursor: 'n1' }) },
+    { body: envelope({ tokens: [{ mint: 't3' }] }, { limit: 2, has_more: false, next_cursor: null }) },
+  );
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const mints = [];
+  for await (const t of client.deployers.iterateTokens({ blockchain: 'bnb', address: W, limit: 2 })) mints.push(t.mint);
+  assert.deepEqual(mints, ['t1', 't2', 't3']);
+  assert.equal(new URL(fetch.calls[0].url).searchParams.get('cursor'), null);
+  assert.equal(new URL(fetch.calls[1].url).searchParams.get('cursor'), 'n1');
+});
+
+test('deployers.activity() joins types into CSV', async () => {
+  const fetch = mockFetch({ body: envelope({ wallet: W, events: [{ type: 'dev_sell' }], dev_trades_scope: { tokens_read: [], note: '' } }) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const res = await client.deployers.activity({ blockchain: 'solana', address: W, types: ['dev_sell', 'dev_transfer_out'], mint: 'm', limit: 200 });
+  assert.equal(res.events[0].type, 'dev_sell');
+  const url = new URL(fetch.calls[0].url);
+  assert.equal(url.pathname, '/v1/deployers/activity');
+  assert.equal(url.searchParams.get('types'), 'dev_sell,dev_transfer_out');
+  assert.equal(url.searchParams.get('mint'), 'm');
+  assert.equal(url.searchParams.get('limit'), '200');
+});
+
+test('deployers.iterateActivity() follows next_cursor', async () => {
+  const fetch = mockFetch(
+    { body: envelope({ events: [{ type: 'launch' }] }, { limit: 1, has_more: true, next_cursor: 'a1' }) },
+    { body: envelope({ events: [{ type: 'migration' }] }, { limit: 1, has_more: false, next_cursor: null }) },
+  );
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const types = [];
+  for await (const e of client.deployers.iterateActivity({ blockchain: 'eth', address: W, types: 'launch,migration' })) types.push(e.type);
+  assert.deepEqual(types, ['launch', 'migration']);
+  assert.equal(new URL(fetch.calls[1].url).searchParams.get('cursor'), 'a1');
+  assert.equal(new URL(fetch.calls[1].url).searchParams.get('types'), 'launch,migration');
+});
+
+test('tokens.deployer() and deployers.forToken() call /v1/tokens/deployer', async () => {
+  const body = envelope({ token: { mint: 'm' }, deployer: { wallet: W, tier: 'good' }, other_tokens: [] });
+  const fetch = mockFetch({ body }, { body });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const a = await client.tokens.deployer({ blockchain: 'base', mint: 'm' });
+  const b = await client.deployers.forToken({ blockchain: 'base', mint: 'm' });
+  assert.equal(a.deployer.tier, 'good');
+  assert.equal(b.deployer.wallet, W);
+  for (const call of fetch.calls) {
+    const url = new URL(call.url);
+    assert.equal(url.pathname, '/v1/tokens/deployer');
+    assert.equal(url.searchParams.get('blockchain'), 'base');
+    assert.equal(url.searchParams.get('mint'), 'm');
+  }
+});
+
+test('deployers.leaderboard() passes sort, period and tiers', async () => {
+  const fetch = mockFetch({ body: envelope({ period: '7d', sort: 'bond_rate', leaderboard: [{ rank: 1, tier: 'elite' }] }) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const res = await client.deployers.leaderboard({ blockchain: 'solana', sort: 'bond_rate', period: '7d', tier: ['elite', 'good'], limit: 10 });
+  assert.equal(res.leaderboard[0].rank, 1);
+  const url = new URL(fetch.calls[0].url);
+  assert.equal(url.pathname, '/v1/deployers/leaderboard');
+  assert.equal(url.searchParams.get('sort'), 'bond_rate');
+  assert.equal(url.searchParams.get('period'), '7d');
+  assert.equal(url.searchParams.get('tier'), 'elite,good');
+  assert.equal(url.searchParams.get('limit'), '10');
+});
+
+test('deployers.feed() passes filters and iterateFeed() follows next_cursor', async () => {
+  const fetch = mockFetch(
+    { body: envelope({ events: [{ event: 'migration' }] }, { limit: 1, has_more: true, next_cursor: 'f1' }) },
+    { body: envelope({ events: [{ event: 'launch' }] }, { limit: 1, has_more: false, next_cursor: null }) },
+  );
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const events = [];
+  for await (const e of client.deployers.iterateFeed({ blockchain: 'solana', event: 'all', min_tier: 'good', include_instant: true, limit: 1 })) {
+    events.push(e.event);
+  }
+  assert.deepEqual(events, ['migration', 'launch']);
+  const first = new URL(fetch.calls[0].url);
+  assert.equal(first.pathname, '/v1/deployers/feed');
+  assert.equal(first.searchParams.get('event'), 'all');
+  assert.equal(first.searchParams.get('min_tier'), 'good');
+  assert.equal(first.searchParams.get('include_instant'), 'true');
+  assert.equal(new URL(fetch.calls[1].url).searchParams.get('cursor'), 'f1');
+});
+
+test('the deployer stream defaults to every chain, validates filters and dispatches events', async () => {
+  const sent = [];
+  let socket;
+  class FakeWS {
+    constructor() {
+      socket = this;
+      this.readyState = 1;
+      queueMicrotask(() => this.onopen?.({}));
+    }
+    send(m) { sent.push(JSON.parse(m)); }
+    close() {}
+  }
+  const rt = new CabalSpyRealtime('wss://x', 'k', { WebSocketImpl: FakeWS, pingInterval: 0, reconnect: false });
+  const got = [];
+  rt.on('migration', (msg) => got.push(msg));
+  await rt.connect();
+
+  rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' });
+  assert.deepEqual(sent.at(-1), { op: 'subscribe', stream: 'deployer', events: ['migration'], min_tier: 'good', blockchain: '*' });
+  rt.subscribe({ stream: 'deployer', blockchain: 'bnb', deployers: ['0xabc'], include_instant: true });
+  assert.deepEqual(sent.at(-1), { op: 'subscribe', stream: 'deployer', blockchain: 'bnb', deployers: ['0xabc'], include_instant: true });
+
+  assert.throws(() => rt.subscribe({ stream: 'deployer', blockchain: 'elysium' }), (err) => err.parameter === 'blockchain');
+  assert.throws(() => rt.subscribe({ stream: 'deployer', events: ['rug'] }), (err) => err.parameter === 'events');
+  assert.throws(() => rt.subscribe({ stream: 'deployer', min_tier: 'unrated' }), (err) => err.parameter === 'min_tier');
+  const tooMany = Array.from({ length: 501 }, (_, i) => `w${i}`);
+  assert.throws(() => rt.subscribe({ stream: 'deployer', deployers: tooMany }), (err) => err.parameter === 'deployers');
+
+  socket.onmessage({
+    data: JSON.stringify({
+      success: true,
+      channel: 'deployer.solana',
+      event: 'migration',
+      data: { blockchain: 'solana', currency: 'SOL', timestamp: '2026-12-15T12:43:42Z', token: { token_symbol: 'X' }, deployer: { tier: 'cold' }, tracked_wallets: null },
+    }),
+  });
+  assert.equal(got.length, 1);
+  assert.equal(got[0].data.deployer.tier, 'cold');
+
+  rt.unsubscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' });
+  assert.equal(sent.at(-1).op, 'unsubscribe');
+  assert.equal(sent.at(-1).blockchain, '*');
+  rt.close();
+});

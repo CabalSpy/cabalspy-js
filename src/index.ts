@@ -1,5 +1,5 @@
 /**
- * CabalSpy SDK — multichain KOL, smart money and whale wallet tracking.
+ * CabalSpy SDK — multichain KOL, smart money, whale and token deployer tracking.
  *
  * Covers the full v1 REST API and the realtime gateway.
  * Chains: solana, bnb, base, eth, rh (Robinhood Chain), elysium (Hyperliquid L2).
@@ -327,7 +327,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.6.0';
+const SDK_VERSION = '0.7.0';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
@@ -385,6 +385,7 @@ export class CabalSpy {
   readonly analytics: AnalyticsResource;
   readonly bundle: BundleResource;
   readonly calls: CallsResource;
+  readonly deployers: DeployersResource;
 
   constructor(options: CabalSpyOptions = {}) {
     const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
@@ -429,6 +430,7 @@ export class CabalSpy {
     this.analytics = new AnalyticsResource(this);
     this.bundle = new BundleResource(this);
     this.calls = new CallsResource(this);
+    this.deployers = new DeployersResource(this);
   }
 
   /**
@@ -963,6 +965,15 @@ export class TokensResource extends Resource {
     return this.client.getRaw('/tokens/holders', { ...params });
   }
 
+  /**
+   * GET /v1/tokens/deployer — who created this token: the deployer's tier and
+   * bond rate, the dev's position in the token, KOL buys and the deployer's
+   * other tokens. Chains: solana, bnb, base, eth, rh.
+   */
+  deployer(params: TokenDeployerParams): Promise<TokenDeployerResponse> {
+    return this.client.deployers.forToken(params);
+  }
+
   /** POST /v1/tokens/batch — up to 100 mints in a single request. */
   batch<C extends Chain>(params: TokensBatchParams<C>): Promise<Record<string, unknown>> {
     assertChainType(params.blockchain, params.type);
@@ -1434,11 +1445,634 @@ export class CallsResource extends Resource {
   }
 }
 
+// ── Deployers ─────────────────────────────────────────────────────────────
+
+/** Chains with deployer tracking. Elysium has none. */
+export const DEPLOYER_CHAINS = ['solana', 'bnb', 'base', 'eth', 'rh'] as const;
+export type DeployerChain = (typeof DEPLOYER_CHAINS)[number];
+
+/**
+ * Deployer tiers, best first. `unrated` means the deployer has no launchpad
+ * launches. See https://docs.cabalspy.xyz/deployer-profile#deployer-tiers
+ */
+export const DEPLOYER_TIERS = ['elite', 'good', 'moderate', 'rising', 'cold', 'new', 'unrated'] as const;
+export type DeployerTier = (typeof DEPLOYER_TIERS)[number];
+
+/** Minimum tier filter for the feed and the deployer stream. 'all' means everyone. */
+export const DEPLOYER_MIN_TIERS = ['all', 'elite', 'good', 'moderate', 'rising', 'cold', 'new'] as const;
+export type DeployerMinTier = (typeof DEPLOYER_MIN_TIERS)[number];
+
+export type DeployerTierConfidence = 'high' | 'medium' | 'low';
+
+/**
+ * bonding: still on the launchpad curve. migrated: moved to a DEX pool.
+ * unconfirmed: the launchpad reported a bond the pool data does not confirm yet.
+ * no_launchpad: created directly on a DEX.
+ */
+export type DeployerTokenStatus = 'bonding' | 'migrated' | 'unconfirmed' | 'no_launchpad';
+export const DEPLOYER_TOKEN_STATUSES = ['all', 'migrated', 'bonding', 'unconfirmed', 'no_launchpad'] as const;
+
+export const DEPLOYER_ACTIVITY_TYPES = [
+  'launch', 'migration', 'dev_buy', 'dev_sell', 'dev_transfer_in', 'dev_transfer_out', 'fee_claim',
+] as const;
+export type DeployerActivityType = (typeof DEPLOYER_ACTIVITY_TYPES)[number];
+
+export const DEPLOYER_LEADERBOARD_SORTS = ['tier', 'migrated', 'bond_rate', 'recent'] as const;
+export type DeployerLeaderboardSort = (typeof DEPLOYER_LEADERBOARD_SORTS)[number];
+
+export const DEPLOYER_PERIODS = ['7d', '30d', '90d', 'all'] as const;
+export type DeployerPeriod = (typeof DEPLOYER_PERIODS)[number];
+
+/** Events on the deployer feed and the deployer stream. */
+export const DEPLOYER_EVENTS = ['launch', 'migration'] as const;
+export type DeployerEvent = (typeof DEPLOYER_EVENTS)[number];
+
+/** Maximum deployer wallets in one deployer stream subscription. */
+export const DEPLOYER_STREAM_MAX_WALLETS = 500;
+
+/** Profile block. Deployers without a public identity have empty strings. */
+export interface DeployerProfileBlock {
+  name: string;
+  image_url: string;
+  twitter: string;
+  telegram: string;
+  blockchain: DeployerChain;
+  currency: Currency;
+  type: 'deployer';
+}
+
+export interface DeployerLaunchStats {
+  total_launches: number;
+  launches_24h: number;
+  launches_7d: number;
+  launches_30d: number;
+  first_launch_at: string | null;
+  last_launch_at: string | null;
+  avg_days_between_launches: number | null;
+  launchpads: Array<{ name: string; count: number }>;
+}
+
+export interface DeployerBondingStats {
+  /** Launches on a launchpad, excluding tokens bonded the moment they launched. */
+  launchpad_launches: number;
+  migrated_count: number;
+  bonding_count: number;
+  unconfirmed_count: number;
+  /** Tokens bonded at launch (launchpads without a curve). Not counted in the bond rate. */
+  instant_bond_count: number;
+  bond_rate_pct: number | null;
+  /** Bond rate over the last 10 launchpad launches. */
+  recent_bond_rate_pct: number | null;
+  /** Newest first, for example ['migrated', 'not_migrated', ...]. */
+  recent_outcomes: string[];
+  current_streak: { type: string; count: number } | null;
+  trend: 'improving' | 'stable' | 'declining' | null;
+  fastest_bond_minutes: number | null;
+  median_time_to_bond_minutes: number | null;
+  avg_time_to_bond_minutes: number | null;
+  last_bond_at: string | null;
+}
+
+export interface DeployerPerformance {
+  tokens_covered: number;
+  reached_100k: number;
+  reached_1m: number;
+  median_ath_market_cap_usd: number | null;
+  avg_ath_market_cap_usd: number | null;
+  best_token: { mint: string; token_symbol: string; ath_market_cap_usd: number | null; ath_at: string | null } | null;
+  traded_24h_count: number;
+  total_volume_24h_usd: number | null;
+}
+
+/** How the dev trades their own tokens. */
+export interface DeployerTradingStats {
+  tokens_traded: number;
+  buy_txn: number;
+  sell_txn: number;
+  total_buy: number;
+  total_buy_usd: number | null;
+  total_sell: number;
+  total_sell_usd: number | null;
+  realized_pnl: number;
+  realized_pnl_usd: number | null;
+  closed_count: number;
+  win_count: number;
+  win_rate_percentage: number | null;
+  fully_sold_count: number;
+  median_time_to_full_exit_minutes: number | null;
+}
+
+export interface DeployerCreatorFees {
+  claims_count: number;
+  total_claimed: number;
+  total_claimed_usd: number | null;
+  last_claim_at: string | null;
+  /** false when the deployer has more tokens than fees were read for. */
+  complete: boolean;
+}
+
+export interface DeployerFunding {
+  from: string;
+  /** For example an exchange hot wallet, null when unknown. */
+  source_name: string | null;
+  amount: number | null;
+  currency: Currency;
+  funded_at: string | null;
+  signature: string | null;
+}
+
+export interface DeployerTrackedWalletsSummary {
+  kol_count: number;
+  smart_count: number;
+  tokens_bought: number;
+  tokens_bought_pct: number | null;
+  total_buy: number;
+  total_buy_usd: number | null;
+  top_tokens: Array<{
+    mint: string;
+    token_symbol: string;
+    kol_count: number;
+    smart_count: number;
+    total_buy_usd: number | null;
+  }>;
+}
+
+/**
+ * GET /v1/deployers/profile. Timestamps in this family of endpoints are
+ * ISO 8601 UTC with a Z suffix, so `new Date()` is safe here.
+ */
+export interface DeployerProfile {
+  wallet: string;
+  profile: DeployerProfileBlock;
+  labels: string[];
+  trading_platform: string | null;
+  quality: { tier: DeployerTier; confidence: DeployerTierConfidence; reasons: string[] };
+  launch_stats: DeployerLaunchStats;
+  bonding_stats: DeployerBondingStats;
+  performance: DeployerPerformance | null;
+  trading_stats: DeployerTradingStats | null;
+  creator_fees: DeployerCreatorFees | null;
+  funding: DeployerFunding | null;
+  tracked_wallets: DeployerTrackedWalletsSummary | null;
+}
+
+export interface DeployerTokenBonding {
+  status: DeployerTokenStatus;
+  /** 0 to 100. */
+  progress: number | null;
+  bonded_at: string | null;
+  time_to_bond_minutes: number | null;
+  /** Bonded the moment it launched (launchpad without a curve). */
+  instant: boolean | null;
+  method: 'launchpad_milestone' | 'pool_migration' | null;
+  /** The migration was seen as it happened. */
+  detected_live?: boolean | null;
+  pool: string | null;
+  pool_address?: string | null;
+}
+
+/** Market block. Values can be null right after a migration, before pool trades come in. */
+export interface DeployerTokenMarket {
+  price?: number | null;
+  price_usd?: number | null;
+  market_cap_usd: number | null;
+  market_cap?: number | null;
+  market_cap_currency?: Currency | null;
+  ath_market_cap_usd?: number | null;
+  ath_at?: string | null;
+  drawdown_from_ath_pct?: number | null;
+  liquidity_usd?: number | null;
+  holders_count?: number | null;
+  volume_24h_usd?: number | null;
+  buy_txn_24h?: number | null;
+  sell_txn_24h?: number | null;
+  traders_24h?: number | null;
+  price_change_1h_pct?: number | null;
+  price_change_24h_pct?: number | null;
+  total_fees_usd?: number | null;
+  last_trade_at?: string | null;
+}
+
+/** Share of the supply in percent. The launch_* fields describe the supply at launch. */
+export interface DeployerTokenDistribution {
+  top10_pct: number | null;
+  dev_pct: number | null;
+  insiders_pct: number | null;
+  insiders_count?: number | null;
+  bundlers_pct: number | null;
+  bundlers_count?: number | null;
+  snipers_pct: number | null;
+  snipers_count?: number | null;
+  launch_top10_pct?: number | null;
+  launch_dev_pct?: number | null;
+  launch_bundlers_pct?: number | null;
+  launch_snipers_pct?: number | null;
+}
+
+/** Fields a chain does not have are null. */
+export interface DeployerTokenSecurity {
+  mint_authority_revoked: boolean | null;
+  freezable: boolean | null;
+  transfer_pausable: boolean | null;
+  buy_tax_pct: number | null;
+  sell_tax_pct: number | null;
+  dexscreener_paid: boolean | null;
+  twitter_reuse_count: number | null;
+}
+
+/** The dev's own trades in one token. */
+export interface DeployerPosition {
+  invested?: number;
+  invested_usd: number | null;
+  sold_value?: number;
+  sold_value_usd: number | null;
+  realized_pnl?: number;
+  realized_pnl_usd: number | null;
+  unrealized_pnl_usd?: number | null;
+  bought_tokens?: number;
+  sold_tokens?: number;
+  held?: number;
+  held_usd?: number | null;
+  bag_pct?: number | null;
+  supply_pct: number | null;
+  sold_all: boolean;
+  buy_txn?: number;
+  sell_txn?: number;
+  first_trade_at?: string | null;
+  last_trade_at?: string | null;
+}
+
+/** KOL and Smart Money activity on one token. */
+export interface DeployerTokenTrackedWallets {
+  kol_count: number;
+  smart_count: number;
+  total_buy?: number;
+  total_buy_usd: number | null;
+  total_sell?: number;
+  total_sell_usd?: number | null;
+  first_buy_at?: string | null;
+  first_buyer: { wallet: string; name: string; type: 'kol' | 'smart' } | null;
+}
+
+export interface DeployerToken {
+  mint: string;
+  token_name: string;
+  token_symbol: string;
+  image_url?: string | null;
+  launchpad: string | null;
+  launchpad_url?: string | null;
+  launched_at: string | null;
+  token_supply?: number | null;
+  token_decimals?: number | null;
+  socials?: { twitter: string; telegram: string; website: string } | null;
+  bonding: DeployerTokenBonding;
+  market?: DeployerTokenMarket | null;
+  distribution?: DeployerTokenDistribution | null;
+  security?: DeployerTokenSecurity | null;
+  deployer_position?: DeployerPosition | null;
+  tracked_wallets?: DeployerTokenTrackedWallets | null;
+}
+
+/** GET /v1/deployers/tokens */
+export interface DeployerTokensResponse {
+  wallet: string;
+  blockchain: DeployerChain;
+  currency: Currency;
+  tokens: DeployerToken[];
+}
+
+export interface DeployerActivityEvent {
+  type: DeployerActivityType;
+  timestamp: string;
+  /** null on fee claims that are not tied to one token. */
+  mint: string | null;
+  token_symbol: string | null;
+  /** Native value of a trade or fee claim. Null for transfers, launches and migrations. */
+  value: number | null;
+  value_usd: number | null;
+  token_amount: number | null;
+  supply_pct: number | null;
+  /** The other wallet of a transfer. */
+  counterparty: string | null;
+  protocol: string | null;
+  signature: string | null;
+  /** On migrations: the token was bonded the moment it launched. */
+  instant?: boolean;
+}
+
+/** GET /v1/deployers/activity */
+export interface DeployerActivityResponse {
+  wallet: string;
+  blockchain: DeployerChain;
+  currency: Currency;
+  /**
+   * Without `mint`, dev trades, transfers and fee claims are read for the
+   * deployer's newest tokens only; launches and migrations cover all tokens.
+   */
+  dev_trades_scope: { tokens_read: string[]; note: string };
+  events: DeployerActivityEvent[];
+}
+
+/** Compact deployer card, as returned by tokens/deployer, the feed and the stream. */
+export interface DeployerCard {
+  wallet: string;
+  profile?: DeployerProfileBlock;
+  tier: DeployerTier;
+  tier_confidence: DeployerTierConfidence;
+  /** tokens/deployer only. */
+  quality_reasons?: string[];
+  total_launches: number;
+  migrated_count: number;
+  instant_bond_count: number;
+  bond_rate_pct: number | null;
+  recent_bond_rate_pct: number | null;
+  last_launch_at: string | null;
+  last_bond_at: string | null;
+  /** tokens/deployer only. */
+  labels?: string[];
+}
+
+/** GET /v1/tokens/deployer */
+export interface TokenDeployerResponse {
+  token: DeployerToken;
+  deployer: DeployerCard;
+  deployer_position: DeployerPosition | null;
+  tracked_wallets: DeployerTokenTrackedWallets | null;
+  other_tokens: Array<{
+    mint: string;
+    token_symbol: string;
+    launched_at: string | null;
+    bonding_status: DeployerTokenStatus;
+    ath_market_cap_usd: number | null;
+  }>;
+}
+
+export interface DeployerLeaderboardEntry {
+  rank: number;
+  wallet: string;
+  profile: DeployerProfileBlock;
+  tier: DeployerTier;
+  tier_confidence: DeployerTierConfidence;
+  total_launches: number;
+  last_launch_at: string | null;
+  /** All-time numbers. */
+  bonding_stats: Pick<
+    DeployerBondingStats,
+    | 'launchpad_launches' | 'migrated_count' | 'instant_bond_count' | 'bond_rate_pct'
+    | 'recent_bond_rate_pct' | 'median_time_to_bond_minutes' | 'last_bond_at' | 'trend'
+  >;
+  /** Numbers inside the chosen period. */
+  period_stats: { launchpad_launches: number; migrated_count: number; bond_rate_pct: number | null };
+}
+
+/** GET /v1/deployers/leaderboard */
+export interface DeployerLeaderboardResponse {
+  blockchain: DeployerChain;
+  currency: Currency;
+  period: DeployerPeriod;
+  sort: DeployerLeaderboardSort;
+  /** How many deployers are known on this chain and since when launches are tracked live. */
+  coverage: { deployers_known: number; tracking_since: string | null };
+  leaderboard: DeployerLeaderboardEntry[];
+}
+
+/** One launch or migration, on the feed (REST) and as `data` on the deployer stream. */
+export interface DeployerFeedEvent {
+  event: DeployerEvent;
+  /** Launch time or migration time. */
+  timestamp: string;
+  token: DeployerToken;
+  /** The deployer card at the time of the request (feed) or event (stream). */
+  deployer: DeployerCard;
+  /** KOL and Smart Money buys so far. Null on stream launches. */
+  tracked_wallets: DeployerTokenTrackedWallets | null;
+}
+
+/** GET /v1/deployers/feed */
+export interface DeployerFeedResponse {
+  blockchain: DeployerChain;
+  currency: Currency;
+  events: DeployerFeedEvent[];
+}
+
+/** `data` of a launch or migration event on the deployer stream. */
+export interface DeployerStreamData extends Omit<DeployerFeedEvent, 'event'> {
+  blockchain: DeployerChain;
+  currency: Currency;
+}
+
+/** A full message on the deployer stream: rt.on('launch' | 'migration', (msg: DeployerStreamEvent) => ...) */
+export interface DeployerStreamEvent extends GatewayEnvelope<DeployerStreamData> {
+  event: DeployerEvent;
+}
+
+export interface DeployerAddressParams {
+  blockchain: DeployerChain;
+  /** The deployer wallet, the one that created the tokens. */
+  address: string;
+}
+
+export interface DeployerTokensParams extends DeployerAddressParams {
+  /** Default: all */
+  status?: (typeof DEPLOYER_TOKEN_STATUSES)[number];
+  /** 1–100. Default: 20 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface DeployerActivityParams extends DeployerAddressParams {
+  /** Omit for every type. */
+  types?: DeployerActivityType | DeployerActivityType[];
+  /** Only events for this token. Dev trades are then read for this token in full. */
+  mint?: string;
+  /** 1–200. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface TokenDeployerParams {
+  blockchain: DeployerChain;
+  mint: string;
+}
+
+export interface DeployerLeaderboardParams {
+  blockchain: DeployerChain;
+  /** Default: tier (tier, then migrations) */
+  sort?: DeployerLeaderboardSort;
+  /** Default: 30d. Only deployers who launched in the period are ranked. */
+  period?: DeployerPeriod;
+  /** Only these tiers, for example ['elite', 'good']. */
+  tier?: DeployerTier | DeployerTier[];
+  /** 1–100. Default: 50 */
+  limit?: number;
+}
+
+export interface DeployerFeedParams {
+  blockchain: DeployerChain;
+  /** Default: all */
+  event?: 'all' | DeployerEvent;
+  /** Only deployers at this tier or better. Default: all */
+  min_tier?: DeployerMinTier;
+  /** Also list tokens bonded the moment they launched. Default: false */
+  include_instant?: boolean;
+  /** 1–100. Default: 20 */
+  limit?: number;
+  cursor?: string;
+}
+
+function assertDeployerChain(chain: string): void {
+  if (!(DEPLOYER_CHAINS as readonly string[]).includes(chain)) {
+    throw new BadRequestError(`Deployers are available on ${DEPLOYER_CHAINS.join(', ')} only, not '${chain}'`, {
+      code: 'invalid_parameter',
+      parameter: 'blockchain',
+      allowed: [...DEPLOYER_CHAINS],
+    });
+  }
+}
+
+function assertOne(value: string | undefined, allowed: readonly string[], parameter: string): void {
+  if (value !== undefined && !allowed.includes(value)) {
+    throw new BadRequestError(`Unknown ${parameter} '${value}'`, {
+      code: 'invalid_parameter',
+      parameter,
+      allowed: [...allowed],
+    });
+  }
+}
+
+/** Walks a cursor-paginated deployer route and yields the items under `key`. */
+async function* iterateItems<T, D>(
+  fetchPage: (cursor: string | undefined) => Promise<Envelope<D>>,
+  items: (data: D) => T[],
+  cursor: string | undefined,
+  maxPages: number,
+): AsyncGenerator<T, void, void> {
+  for (let i = 0; i < maxPages; i++) {
+    const page = await fetchPage(cursor);
+    for (const item of items(page.data) ?? []) yield item;
+    cursor = page.pagination?.next_cursor ?? undefined;
+    if (!page.pagination?.has_more || !cursor) return;
+  }
+}
+
+/**
+ * Token deployers: the wallets that create tokens, with tier, bond rate,
+ * launch history, the dev's own trading, creator fees and KOL buys.
+ * Chains: solana, bnb, base, eth, rh.
+ *
+ * For launches and migrations as they happen, subscribe to
+ * { stream: 'deployer' } on the realtime client.
+ */
+export class DeployersResource extends Resource {
+  /** GET /v1/deployers/profile — tier, launch and bonding stats, performance, dev trading, fees, funding. */
+  profile(params: DeployerAddressParams): Promise<DeployerProfile> {
+    assertDeployerChain(params.blockchain);
+    return this.client.get<DeployerProfile>('/deployers/profile', { ...params });
+  }
+
+  profileRaw(params: DeployerAddressParams): Promise<Envelope<DeployerProfile>> {
+    assertDeployerChain(params.blockchain);
+    return this.client.getRaw<DeployerProfile>('/deployers/profile', { ...params });
+  }
+
+  /** GET /v1/deployers/tokens — every token the deployer created, newest first. */
+  tokens(params: DeployerTokensParams): Promise<DeployerTokensResponse> {
+    return this.tokensRaw(params).then((env) => env.data);
+  }
+
+  /** Like tokens(), with pagination (next_cursor) and meta. */
+  tokensRaw(params: DeployerTokensParams): Promise<Envelope<DeployerTokensResponse>> {
+    assertDeployerChain(params.blockchain);
+    assertOne(params.status, DEPLOYER_TOKEN_STATUSES, 'status');
+    return this.client.getRaw<DeployerTokensResponse>('/deployers/tokens', { ...params });
+  }
+
+  /** Walks every page: for await (const token of client.deployers.iterateTokens({ ... })) */
+  iterateTokens(params: DeployerTokensParams, maxPages = 100): AsyncGenerator<DeployerToken, void, void> {
+    assertDeployerChain(params.blockchain);
+    assertOne(params.status, DEPLOYER_TOKEN_STATUSES, 'status');
+    return iterateItems((cursor) => this.tokensRaw({ ...params, cursor }), (d) => d.tokens, params.cursor, maxPages);
+  }
+
+  /**
+   * GET /v1/deployers/activity — launches, migrations, dev buys and sells,
+   * transfers and fee claims, newest first.
+   */
+  activity(params: DeployerActivityParams): Promise<DeployerActivityResponse> {
+    return this.activityRaw(params).then((env) => env.data);
+  }
+
+  /** Like activity(), with pagination (next_cursor) and meta. */
+  activityRaw(params: DeployerActivityParams): Promise<Envelope<DeployerActivityResponse>> {
+    return this.client.getRaw<DeployerActivityResponse>('/deployers/activity', activityQuery(params));
+  }
+
+  /** Walks every page: for await (const event of client.deployers.iterateActivity({ ... })) */
+  iterateActivity(params: DeployerActivityParams, maxPages = 100): AsyncGenerator<DeployerActivityEvent, void, void> {
+    activityQuery(params);
+    return iterateItems((cursor) => this.activityRaw({ ...params, cursor }), (d) => d.events, params.cursor, maxPages);
+  }
+
+  /** GET /v1/tokens/deployer — who created this token. Same as client.tokens.deployer(). */
+  forToken(params: TokenDeployerParams): Promise<TokenDeployerResponse> {
+    assertDeployerChain(params.blockchain);
+    return this.client.get<TokenDeployerResponse>('/tokens/deployer', { ...params });
+  }
+
+  /** GET /v1/deployers/leaderboard — the best deployers for a period. */
+  leaderboard(params: DeployerLeaderboardParams): Promise<DeployerLeaderboardResponse> {
+    return this.client.get<DeployerLeaderboardResponse>('/deployers/leaderboard', leaderboardQuery(params));
+  }
+
+  leaderboardRaw(params: DeployerLeaderboardParams): Promise<Envelope<DeployerLeaderboardResponse>> {
+    return this.client.getRaw<DeployerLeaderboardResponse>('/deployers/leaderboard', leaderboardQuery(params));
+  }
+
+  /** GET /v1/deployers/feed — recent launches and migrations with the deployer card. */
+  feed(params: DeployerFeedParams): Promise<DeployerFeedResponse> {
+    return this.feedRaw(params).then((env) => env.data);
+  }
+
+  /** Like feed(), with pagination (next_cursor) and meta. */
+  feedRaw(params: DeployerFeedParams): Promise<Envelope<DeployerFeedResponse>> {
+    return this.client.getRaw<DeployerFeedResponse>('/deployers/feed', feedQuery(params));
+  }
+
+  /** Walks every page: for await (const event of client.deployers.iterateFeed({ ... })) */
+  iterateFeed(params: DeployerFeedParams, maxPages = 100): AsyncGenerator<DeployerFeedEvent, void, void> {
+    feedQuery(params);
+    return iterateItems((cursor) => this.feedRaw({ ...params, cursor }), (d) => d.events, params.cursor, maxPages);
+  }
+}
+
+function activityQuery(params: DeployerActivityParams): Query {
+  assertDeployerChain(params.blockchain);
+  const q: Query = { ...(params as unknown as Record<string, QueryValue>) };
+  q.types = assertChoices(params.types, DEPLOYER_ACTIVITY_TYPES, 'types');
+  return q;
+}
+
+function leaderboardQuery(params: DeployerLeaderboardParams): Query {
+  assertDeployerChain(params.blockchain);
+  assertOne(params.sort, DEPLOYER_LEADERBOARD_SORTS, 'sort');
+  assertOne(params.period, DEPLOYER_PERIODS, 'period');
+  const q: Query = { ...(params as unknown as Record<string, QueryValue>) };
+  q.tier = assertChoices(params.tier, DEPLOYER_TIERS, 'tier');
+  return q;
+}
+
+function feedQuery(params: DeployerFeedParams): Query {
+  assertDeployerChain(params.blockchain);
+  assertOne(params.event, ['all', ...DEPLOYER_EVENTS], 'event');
+  assertOne(params.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
+  return { ...params };
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  REALTIME (WEBSOCKET GATEWAY)
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call';
+export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call' | 'deployer';
 
 export interface GatewayEnvelope<T = unknown> {
   success: boolean;
@@ -1546,6 +2180,26 @@ export interface CallSubscription {
 }
 
 /**
+ * deployer: token launches and migrations with the deployer's tier and track
+ * record. Events: launch, migration (data is DeployerStreamData). One
+ * subscription per chain: subscribing to the same chain again replaces its
+ * filters. Each delivered event costs 1 credit.
+ */
+export interface DeployerSubscription {
+  stream: 'deployer';
+  /** '*' for every chain. Default: '*' */
+  blockchain?: DeployerChain | '*';
+  /** Default: both. */
+  events?: DeployerEvent[];
+  /** Only deployers at this tier or better. Default: all */
+  min_tier?: DeployerMinTier;
+  /** Only these deployer wallets, up to 500. */
+  deployers?: string[];
+  /** Also send migrations of tokens bonded the moment they launched. Default: false */
+  include_instant?: boolean;
+}
+
+/**
  * Distributed across every chain so the chain/type pairing is enforced inside
  * subscribe() too. Without the mapped type, WalletTypeFor<Chain> would collapse
  * into the union of all types and { blockchain: 'base', type: 'whale' } would
@@ -1557,6 +2211,7 @@ export type Subscription =
   | SignalSubscription
   | BundleSubscription
   | CallSubscription
+  | DeployerSubscription
   | { [C in Chain]: HolderSubscription<C> }[Chain]
   | { [C in Chain]: BalanceSubscription<C> }[Chain];
 
@@ -1630,7 +2285,7 @@ export class CabalSpyRealtime {
   /**
    * Registers an event handler. Gateway events:
    *   position_update | wallet_count | signal | kol_bundle | holder_update |
-   *   balance_update | init | call
+   *   balance_update | init | call | launch | migration
    * SDK events: 'open' | 'close' | 'error' | 'ack' | 'message'
    */
   on<T = unknown>(event: string, handler: Handler<T>): this {
@@ -1797,10 +2452,11 @@ export class CabalSpyRealtime {
   subscribe(sub: Subscription): this {
     validateSubscription(sub);
     // bundle is Solana only, so send it explicitly rather than relying on
-    // the server default. call defaults to every chain.
+    // the server default. call and deployer default to every chain.
     const normalized: Subscription =
       sub.stream === 'bundle' ? ({ ...sub, blockchain: 'solana' } as Subscription)
-        : sub.stream === 'call' ? ({ ...sub, blockchain: sub.blockchain ?? '*' } as Subscription)
+        : sub.stream === 'call' || sub.stream === 'deployer'
+          ? ({ ...sub, blockchain: sub.blockchain ?? '*' } as Subscription)
         : sub;
     this.subs.set(CabalSpyRealtime.key(normalized), normalized);
     this.send({ op: 'subscribe', ...normalized });
@@ -1814,8 +2470,12 @@ export class CabalSpyRealtime {
   }
 
   unsubscribe(sub: Subscription): this {
-    this.subs.delete(CabalSpyRealtime.key(sub));
-    this.send({ op: 'unsubscribe', ...sub });
+    const normalized: Subscription =
+      (sub.stream === 'call' || sub.stream === 'deployer') && sub.blockchain === undefined
+        ? ({ ...sub, blockchain: '*' } as Subscription)
+        : sub;
+    this.subs.delete(CabalSpyRealtime.key(normalized));
+    this.send({ op: 'unsubscribe', ...normalized });
     return this;
   }
 
@@ -1874,6 +2534,19 @@ function validateSubscription(sub: Subscription): void {
       assertChoices(sub.blockchain, CALL_CHAINS, 'blockchain');
     }
     if (sub.tiers !== undefined) assertChoices(sub.tiers, CALL_TIERS, 'tiers');
+    return;
+  }
+
+  if (sub.stream === 'deployer') {
+    if (sub.blockchain !== undefined && sub.blockchain !== '*') assertDeployerChain(sub.blockchain);
+    if (sub.events !== undefined) assertChoices(sub.events, DEPLOYER_EVENTS, 'events');
+    assertOne(sub.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
+    if (sub.deployers !== undefined && sub.deployers.length > DEPLOYER_STREAM_MAX_WALLETS) {
+      throw new BadRequestError(
+        `At most ${DEPLOYER_STREAM_MAX_WALLETS} deployers per subscription, received ${sub.deployers.length}`,
+        { code: 'invalid_parameter', parameter: 'deployers' },
+      );
+    }
     return;
   }
 

@@ -1,14 +1,14 @@
-# CabalSpy SDK — KOL and smart money wallet tracking API
+# CabalSpy SDK — KOL, smart money and token deployer tracking API
 
 Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
 
-Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Full v1 REST coverage plus seven WebSocket streams.
+Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind any launch: tier, bond rate, dev selling and creator fees. Full v1 REST coverage plus eight WebSocket streams.
 
 ```bash
 npm install cabalspy
 ```
 
-**What you can build with it:** copy-trading bots, KOL leaderboards, memecoin alert systems, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
+**What you can build with it:** copy-trading bots, KOL leaderboards, memecoin alert systems, dev checkers and launch snipers, wallet analytics dashboards, bundle and sniper detection, portfolio and PnL trackers.
 
 ## Try it without signing up
 
@@ -81,6 +81,7 @@ rt.on('position_update', (msg) => console.log('trade', msg.data));
 rt.on('signal',          (msg) => console.log('signal', msg.data));
 rt.on('kol_bundle',      (msg) => console.log('bundle', msg.data));
 rt.on('call',            (msg) => console.log('call', msg.data.tier_label, msg.data.token.symbol));
+rt.on('migration',       (msg) => console.log('migration', msg.data.token.token_symbol, msg.data.deployer.tier));
 
 await rt.connect();
 
@@ -92,6 +93,7 @@ rt.subscribe({
   kol: { min_buy: 2, entry_at: [3, 5, 10], exit_at: [2, 0] },
 });
 rt.subscribe({ stream: 'call', blockchain: 'solana', tiers: ['good'] }); // or omit blockchain for every chain
+rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' }); // every chain
 ```
 
 ## Chain coverage
@@ -247,6 +249,47 @@ Setting any gated filter (`kol`, `smart`, `kol_min_buy`, `kol_exit`, `include_wa
 - Tiers: `gamble`, `moderate`, `good`, `big`, `whale` (`big` and `whale` on Solana only)
 - `performance.status` is `pending` for about two days, until the call has been measured over 24 h
 
+### Deployers
+
+Look up the wallet that created a token before you buy: its tier, how often its launches migrate, whether the dev
+dumps their own tokens, creator fees, funding source and which KOLs bought in. Chains: `solana`, `bnb`, `base`,
+`eth`, `rh`.
+
+```ts
+// Who created this token, and how good is their track record?
+const { deployer, deployer_position } = await client.tokens.deployer({ blockchain: 'solana', mint: 'MINT_ADDRESS' });
+console.log(deployer.tier, deployer.bond_rate_pct, '% bonded, dev sold all:', deployer_position?.sold_all);
+
+// Full profile and every dev sell, across all pages
+const profile = await client.deployers.profile({ blockchain: 'solana', address: deployer.wallet });
+for await (const e of client.deployers.iterateActivity({ blockchain: 'solana', address: deployer.wallet, types: ['dev_sell'] })) {
+  console.log(e.timestamp, e.token_symbol, e.supply_pct, '% of supply');
+}
+
+// Best deployers this week, and live migrations by good devs
+const board = await client.deployers.leaderboard({ blockchain: 'solana', period: '7d', tier: ['elite', 'good'] });
+rt.subscribe({ stream: 'deployer', blockchain: 'solana', events: ['migration'], min_tier: 'good' });
+```
+
+| Method | Endpoint |
+|---|---|
+| `deployers.profile({ blockchain, address })` | `GET /v1/deployers/profile` |
+| `deployers.tokens({ blockchain, address, status?, limit?, cursor? })` | `GET /v1/deployers/tokens` |
+| `deployers.iterateTokens({ ... })` | every page, token by token |
+| `deployers.activity({ blockchain, address, types?, mint?, limit?, cursor? })` | `GET /v1/deployers/activity` |
+| `deployers.iterateActivity({ ... })` | every page, event by event |
+| `tokens.deployer({ blockchain, mint })` (alias `deployers.forToken`) | `GET /v1/tokens/deployer` |
+| `deployers.leaderboard({ blockchain, sort?, period?, tier?, limit? })` | `GET /v1/deployers/leaderboard` |
+| `deployers.feed({ blockchain, event?, min_tier?, include_instant?, limit?, cursor? })` | `GET /v1/deployers/feed` |
+| `deployers.iterateFeed({ ... })` | every page, event by event |
+
+- Tiers: `elite`, `good`, `moderate`, `rising`, `cold`, `new`, `unrated`
+- Token status: `bonding`, `migrated`, `unconfirmed`, `no_launchpad`
+- Activity types: `launch`, `migration`, `dev_buy`, `dev_sell`, `dev_transfer_in`, `dev_transfer_out`, `fee_claim`
+- Stream: `{ stream: 'deployer', blockchain?, events?, min_tier?, deployers?, include_instant? }`, events `launch` and
+  `migration`, up to 500 deployer wallets per subscription, 1 credit per delivered event
+- Timestamps on these endpoints are ISO 8601 UTC
+
 ### Bundles
 
 | Method | Endpoint |
@@ -356,6 +399,10 @@ KOL stands for Key Opinion Leader: a trader or crypto personality whose token ca
 ### How is smart money different from a KOL?
 
 A KOL is identified by influence, a smart money wallet by track record. KOL trades carry social signal; smart money trades carry statistical signal. CabalSpy exposes both as separate wallet types on the same endpoints, so you can query either or merge them.
+
+### What is a token deployer?
+
+The wallet that created a token. CabalSpy rates deployers by their launch history: how many of their launchpad tokens migrated to a DEX, how fast, how high they went, and whether the dev sells into the first buyers. `client.tokens.deployer()` answers "who made this and can I trust them" in one call.
 
 ### What does bundle detection do?
 
