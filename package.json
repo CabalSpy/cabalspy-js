@@ -1,7 +1,7 @@
 {
   "name": "cabalspy",
   "version": "0.7.1",
-  "description": "KOL, smart money and token deployer tracking API for Solana, Base, BNB Chain, Ethereum and Robinhood Chain. Realtime KOL trades, whale wallets, token deployers and launches, copy-trading signals, bundle detection, token holders and PnL over REST and WebSocket.",
+  "description": "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. Realtime KOL trades, whale wallets, token deployers and launches, copy-trading signals, bundle detection, token holders and PnL over REST and WebSocket.",
   "keywords": [
     "cabalspy",
     "kol",

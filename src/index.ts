@@ -2136,7 +2136,6 @@ export interface SignalSubscription {
   blockchain: Chain;
   token?: string;
   kol?: SignalTypeBlock;
-  /** Unavailable on eth. The server rejects the subscription. */
   smart?: SignalTypeBlock;
   include_wallets?: string[];
   exclude_wallets?: string[];

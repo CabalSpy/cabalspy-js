@@ -109,7 +109,7 @@ rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' }); /
 
 ### KOL tracking API for Solana
 
-The deepest coverage of the five. Solana is the only chain with `whale` wallets, live market cap and unrealized PnL, pump.fun bonding curve progress, and the `bundle` stream that detects KOL wallets buying through Jito bundles alongside side wallets.
+The deepest coverage of the six. Solana is the only chain with `whale` wallets, live market cap and unrealized PnL, pump.fun bonding curve progress, and the `bundle` stream that detects KOL wallets buying through Jito bundles alongside side wallets.
 
 ```ts
 await client.signals.list({ blockchain: 'solana', type: 'kol', mode: 'cluster', min_wallets: 5 });
@@ -349,7 +349,7 @@ await client.wallets.lookup(addr);
 console.log(client.lastRateLimit); // { limit, remaining, reset }
 ```
 
-Each authenticated request costs 10 credits. Rate limits are per minute and per plan.
+Each authenticated request costs 10 credits. Rate limits are per second and per plan.
 
 ## Pagination
 
