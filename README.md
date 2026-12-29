@@ -4,6 +4,8 @@ Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet t
 
 Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees. REST, eight WebSocket streams and signed webhooks.
 
+For each token you also get its **snipers** and **insiders**: how many there are and how much of the supply they hold (supply share on 5 chains, insider count on 6).
+
 ```bash
 npm install cabalspy
 ```
