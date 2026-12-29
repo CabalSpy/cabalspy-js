@@ -1,7 +1,8 @@
 /**
  * CabalSpy SDK — multichain KOL, smart money, whale and token deployer tracking.
  *
- * Covers the full v1 REST API and the realtime gateway.
+ * Covers wallets, tokens, trades, signals, calls, deployers and webhooks over
+ * REST, plus the eight streams of the realtime gateway.
  * Chains: solana, bnb, base, eth, rh (Robinhood Chain), elysium (Hyperliquid L2).
  *
  * Auth: Authorization: Bearer <API_KEY> (or ?api_key=).
@@ -54,18 +55,21 @@ export const CURRENCY_BY_CHAIN: Record<Chain, Currency> = {
 };
 
 /**
- * Chains for which the REST API returns market cap, price and unrealized PNL.
- * On every other chain those REST fields come back null.
- *
- * The websocket gateway is different: it computes market cap for all chains
- * through its own price service, so `position_update`, `holder_update` and
- * `signal` events carry populated market cap and unrealized PNL on bnb, base,
- * eth and rh as well. Same field names, different availability per surface.
+ * Chains for which the token endpoints of the REST API return market cap and
+ * price: all of them. A single value can still be null when no price is known.
+ * For unrealized PNL see UNREALIZED_PNL_CHAINS_REST.
  */
-export const MARKETCAP_CHAINS_REST: readonly Chain[] = ['solana'];
+export const MARKETCAP_CHAINS_REST: readonly Chain[] = [...CHAINS];
 
-/** @deprecated Renamed to MARKETCAP_CHAINS_REST — the rule is REST-only. */
-export const MARKETCAP_CHAINS: readonly Chain[] = ['solana'];
+/** @deprecated Renamed to MARKETCAP_CHAINS_REST. */
+export const MARKETCAP_CHAINS: readonly Chain[] = MARKETCAP_CHAINS_REST;
+
+/**
+ * Chains for which the REST API fills `unrealized_pnl_*` and `remaining_*` of a
+ * position. On the other chains these fields are null on REST. The websocket
+ * gateway fills them on every chain.
+ */
+export const UNREALIZED_PNL_CHAINS_REST: readonly Chain[] = ['solana'];
 
 export function walletTypeIsValid(chain: Chain, type: string): boolean {
   return (WALLET_TYPES_BY_CHAIN[chain] as readonly string[]).includes(type);
@@ -138,7 +142,7 @@ export interface DemoInfo {
 export interface RateLimitInfo {
   limit: number | null;
   remaining: number | null;
-  /** Unix seconds at which the current minute window resets. */
+  /** Unix seconds at which the limit resets. Limits count requests per second. */
   reset: number | null;
 }
 
@@ -146,6 +150,8 @@ export interface RateLimitInfo {
 export interface Envelope<T> extends ApiResponse<T> {
   rateLimit: RateLimitInfo;
   status: number;
+  /** Credits this request cost (X-Credits-Charged header), null when the server did not say. */
+  creditsCharged?: number | null;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -206,7 +212,7 @@ export class AuthenticationError extends CabalSpyError {}
 export class PermissionError extends CabalSpyError {}
 /** 403 — insufficient_credits. Separate class so billing can be handled on its own. */
 export class InsufficientCreditsError extends PermissionError {}
-/** 404 — wallet_not_found / token_not_found */
+/** 404 — wallet_not_found / token_not_found / deployer_not_found / webhook_not_found */
 export class NotFoundError extends CabalSpyError {}
 /** 429 — rate_limit_exceeded */
 export class RateLimitError extends CabalSpyError {
@@ -238,6 +244,8 @@ export class DemoLimitError extends RateLimitError {
     this.upgrade = { ...DEMO_UPGRADE, ...opts.upgrade };
   }
 }
+/** An incoming webhook did not pass verifyWebhookSignature(). `code` says why. */
+export class WebhookVerificationError extends CabalSpyError {}
 /** 5xx — internal_error / service_unavailable */
 export class ServerError extends CabalSpyError {}
 /** Network failure, timeout or aborted connection. */
@@ -318,8 +326,7 @@ export interface CabalSpyOptions {
    * const client = new CabalSpy({ payments: wrapFetchWithPayment(fetch, payer) });
    * ```
    *
-   * `@x402/fetch` and `@x402/svm` are optional peer dependencies; install them
-   * only if you want this. An API key still takes precedence when both are set,
+   * `@x402/fetch` and `@x402/svm` are installed with this package. An API key still takes precedence when both are set,
    * so an existing integration never starts spending unexpectedly.
    */
   payments?: typeof globalThis.fetch;
@@ -327,10 +334,19 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.7.1';
+const SDK_VERSION = '0.8.0';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
+
+export interface RequestOptions {
+  /**
+   * 'always' (default) repeats a request after 429, 5xx and network errors.
+   * 'rate-limit' repeats it after 429 only. Use it for requests that must not
+   * run twice, because after a timeout the first one may have worked.
+   */
+  retry?: 'always' | 'rate-limit';
+}
 
 function buildQuery(params: Query): string {
   const sp = new URLSearchParams();
@@ -374,6 +390,9 @@ export class CabalSpy {
   /** Rate limit state from the most recent request. */
   lastRateLimit: RateLimitInfo = { limit: null, remaining: null, reset: null };
 
+  /** Credits the most recent successful request cost, null when unknown. */
+  lastCreditsCharged: number | null = null;
+
   /** The `demo` block of the most recent response, null outside the demo. */
   lastDemo: DemoInfo | null = null;
 
@@ -386,6 +405,7 @@ export class CabalSpy {
   readonly bundle: BundleResource;
   readonly calls: CallsResource;
   readonly deployers: DeployersResource;
+  readonly webhooks: WebhooksResource;
 
   constructor(options: CabalSpyOptions = {}) {
     const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
@@ -431,6 +451,7 @@ export class CabalSpy {
     this.bundle = new BundleResource(this);
     this.calls = new CallsResource(this);
     this.deployers = new DeployersResource(this);
+    this.webhooks = new WebhooksResource(this);
   }
 
   /**
@@ -458,16 +479,42 @@ export class CabalSpy {
   }
 
   /** POST returning the full envelope. */
-  async postRaw<T>(path: string, body: unknown): Promise<Envelope<T>> {
-    return this.request<T>('POST', path, body);
+  async postRaw<T>(path: string, body?: unknown, options: RequestOptions = {}): Promise<Envelope<T>> {
+    return this.request<T>('POST', path, body, options);
   }
 
   /** POST returning only the data payload. */
-  async post<T>(path: string, body: unknown): Promise<T> {
-    return (await this.postRaw<T>(path, body)).data;
+  async post<T>(path: string, body?: unknown, options: RequestOptions = {}): Promise<T> {
+    return (await this.postRaw<T>(path, body, options)).data;
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Envelope<T>> {
+  /** PATCH returning the full envelope. */
+  async patchRaw<T>(path: string, body: unknown, options: RequestOptions = {}): Promise<Envelope<T>> {
+    return this.request<T>('PATCH', path, body, options);
+  }
+
+  /** PATCH returning only the data payload. */
+  async patch<T>(path: string, body: unknown, options: RequestOptions = {}): Promise<T> {
+    return (await this.patchRaw<T>(path, body, options)).data;
+  }
+
+  /** DELETE returning the full envelope. */
+  async deleteRaw<T>(path: string, options: RequestOptions = {}): Promise<Envelope<T>> {
+    return this.request<T>('DELETE', path, undefined, options);
+  }
+
+  /** DELETE returning only the data payload. */
+  async delete<T>(path: string, options: RequestOptions = {}): Promise<T> {
+    return (await this.deleteRaw<T>(path, options)).data;
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+    options: RequestOptions = {},
+  ): Promise<Envelope<T>> {
+    const rateLimitOnly = options.retry === 'rate-limit';
     const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
     let lastError: CabalSpyError | undefined;
 
@@ -500,6 +547,7 @@ export class CabalSpy {
           aborted ? `Request timed out after ${this.timeout} ms: ${method} ${path}` : `Network error: ${(err as Error).message}`,
           { code: aborted ? 'timeout' : 'connection_error' },
         );
+        if (rateLimitOnly) throw lastError;
         continue; // Network errors are retryable
       } finally {
         clearTimeout(timer);
@@ -530,7 +578,8 @@ export class CabalSpy {
           res.status, errBody, rateLimit, retryAfter, `HTTP ${res.status} on ${method} ${path}`, upgrade,
         );
 
-        if (isRetryable(error) && attempt < this.maxRetries) {
+        const retryable = isRetryable(error) && (!rateLimitOnly || error instanceof RateLimitError);
+        if (retryable && attempt < this.maxRetries) {
           lastError = error;
           continue;
         }
@@ -546,7 +595,9 @@ export class CabalSpy {
 
       const env = parsed as ApiResponse<T>;
       this.lastDemo = env.demo ?? null;
-      return { ...env, rateLimit, status: res.status };
+      const creditsCharged = parseIntHeader(res.headers, 'X-Credits-Charged');
+      this.lastCreditsCharged = creditsCharged;
+      return { ...env, rateLimit, status: res.status, creditsCharged };
     }
 
     throw lastError ?? new ConnectionError(`Request failed: ${method} ${path}`);
@@ -708,6 +759,8 @@ export interface ListWalletsParams<C extends Chain = Chain> {
 export interface WalletHistoryParams {
   blockchain: Chain;
   address: string;
+  /** Optional. The API finds the wallet type from the address. */
+  type?: WalletType;
   /** Server default is 500, maximum 1000. */
   limit?: number;
   cursor?: string;
@@ -784,12 +837,12 @@ export class WalletsResource extends Resource {
 
   /** GET /v1/wallets/history — trade history, cursor paginated. */
   history(params: WalletHistoryParams): Promise<unknown> {
-    assertChainType(params.blockchain);
+    assertChainType(params.blockchain, params.type);
     return this.client.get('/wallets/history', { ...params });
   }
 
   historyRaw(params: WalletHistoryParams): Promise<Envelope<unknown>> {
-    assertChainType(params.blockchain);
+    assertChainType(params.blockchain, params.type);
     return this.client.getRaw('/wallets/history', { ...params });
   }
 
@@ -972,6 +1025,19 @@ export class TokensResource extends Resource {
    */
   deployer(params: TokenDeployerParams): Promise<TokenDeployerResponse> {
     return this.client.deployers.forToken(params);
+  }
+
+  /**
+   * GET /v1/tokens/almost-bonded — tokens close to completing their bonding
+   * curve, with progress, speed, estimated minutes left and the deployer's
+   * record. Chains: solana, bnb, rh.
+   */
+  almostBonded(params: AlmostBondedParams): Promise<AlmostBondedResponse> {
+    return this.almostBondedRaw(params).then((env) => env.data);
+  }
+
+  almostBondedRaw(params: AlmostBondedParams): Promise<Envelope<AlmostBondedResponse>> {
+    return this.client.getRaw<AlmostBondedResponse>('/tokens/almost-bonded', almostBondedQuery(params));
   }
 
   /** POST /v1/tokens/batch — up to 100 mints in a single request. */
@@ -1258,7 +1324,8 @@ export interface BundleEntry {
   bundle_id: string | null;
   kol_wallet: string | null;
   kol_profile: BundleProfile | null;
-  confidence: number | null;
+  /** 'low', 'medium', 'high' or 'verified'. `number` stays in the type for older code. */
+  confidence: string | number | null;
   jito_confirmed: boolean | null;
   proof_type: string | null;
   slot: number | null;
@@ -1290,7 +1357,7 @@ export class BundleResource extends Resource {
 
 // ── Calls ─────────────────────────────────────────────────────────────────
 
-/** Chains with curated calls. Base has none. */
+/** Chains with curated calls. Base and Elysium have none. */
 export const CALL_CHAINS = ['solana', 'bnb', 'eth', 'rh'] as const;
 export type CallChain = (typeof CALL_CHAINS)[number];
 
@@ -1314,6 +1381,11 @@ export interface CallPerformance {
   peak_multiple: number | null;
   peak_market_cap: number | null;
   minutes_to_peak: number | null;
+  /** Price 30 seconds, 1 minute, 5 minutes and 1 hour after the call, divided by the price at the call. */
+  multiple_30s?: number | null;
+  multiple_1m?: number | null;
+  multiple_5m?: number | null;
+  multiple_1h?: number | null;
   /** Price 24 h after the call, divided by the price at the call. */
   close_24h_multiple: number | null;
   evaluated_at: string | null;
@@ -1451,14 +1523,22 @@ export class CallsResource extends Resource {
 export const DEPLOYER_CHAINS = ['solana', 'bnb', 'base', 'eth', 'rh'] as const;
 export type DeployerChain = (typeof DEPLOYER_CHAINS)[number];
 
+/** Chains whose launchpads have a bonding curve that can be followed. */
+export const ALMOST_BONDED_CHAINS = ['solana', 'bnb', 'rh'] as const;
+export type AlmostBondedChain = (typeof ALMOST_BONDED_CHAINS)[number];
+
 /**
- * Deployer tiers, best first. `unrated` means the deployer has no launchpad
- * launches. See https://docs.cabalspy.xyz/deployer-profile#deployer-tiers
+ * Deployer tiers, best first. `unrated` means no launches on a launchpad whose
+ * curve can be checked on chain. `rugger` means more than 75% of all launches
+ * rugged, whatever the bond rate. The tiers from elite to new come from the
+ * bond history and exist on solana, bnb and rh; on base and eth a deployer is
+ * unrated or rugger.
+ * See https://docs.cabalspy.xyz/deployer-profile#deployer-tiers
  */
-export const DEPLOYER_TIERS = ['elite', 'good', 'moderate', 'rising', 'cold', 'new', 'unrated'] as const;
+export const DEPLOYER_TIERS = ['elite', 'good', 'moderate', 'rising', 'cold', 'new', 'unrated', 'rugger'] as const;
 export type DeployerTier = (typeof DEPLOYER_TIERS)[number];
 
-/** Minimum tier filter for the feed and the deployer stream. 'all' means everyone. */
+/** Minimum tier filter for the feed, almost bonded tokens, webhooks and the deployer stream. 'all' means everyone. */
 export const DEPLOYER_MIN_TIERS = ['all', 'elite', 'good', 'moderate', 'rising', 'cold', 'new'] as const;
 export type DeployerMinTier = (typeof DEPLOYER_MIN_TIERS)[number];
 
@@ -1467,10 +1547,15 @@ export type DeployerTierConfidence = 'high' | 'medium' | 'low';
 /**
  * bonding: still on the launchpad curve. migrated: moved to a DEX pool.
  * unconfirmed: the launchpad reported a bond the pool data does not confirm yet.
+ * unknown: the launchpad's curve cannot be checked on chain.
+ * no_curve: the launchpad starts tokens directly in a DEX pool.
  * no_launchpad: created directly on a DEX.
+ * The last three are not part of the bond rate.
  */
-export type DeployerTokenStatus = 'bonding' | 'migrated' | 'unconfirmed' | 'no_launchpad';
-export const DEPLOYER_TOKEN_STATUSES = ['all', 'migrated', 'bonding', 'unconfirmed', 'no_launchpad'] as const;
+export type DeployerTokenStatus = 'bonding' | 'migrated' | 'unconfirmed' | 'unknown' | 'no_curve' | 'no_launchpad';
+export const DEPLOYER_TOKEN_STATUSES = [
+  'all', 'migrated', 'bonding', 'unconfirmed', 'unknown', 'no_curve', 'no_launchpad',
+] as const;
 
 export const DEPLOYER_ACTIVITY_TYPES = [
   'launch', 'migration', 'dev_buy', 'dev_sell', 'dev_transfer_in', 'dev_transfer_out', 'fee_claim',
@@ -1483,12 +1568,32 @@ export type DeployerLeaderboardSort = (typeof DEPLOYER_LEADERBOARD_SORTS)[number
 export const DEPLOYER_PERIODS = ['7d', '30d', '90d', 'all'] as const;
 export type DeployerPeriod = (typeof DEPLOYER_PERIODS)[number];
 
-/** Events on the deployer feed and the deployer stream. */
-export const DEPLOYER_EVENTS = ['launch', 'migration'] as const;
+/** Periods of deployers.stats(). */
+export const DEPLOYER_STATS_PERIODS = ['24h', '7d', '30d', 'all'] as const;
+export type DeployerStatsPeriod = (typeof DEPLOYER_STATS_PERIODS)[number];
+
+/** Tiers deployers.bestTokens() can be filtered by. 'all' means these four. */
+export const BEST_TOKENS_TIERS = ['elite', 'good', 'moderate', 'rising'] as const;
+export type BestTokensTier = (typeof BEST_TOKENS_TIERS)[number];
+
+export const BEST_TOKENS_SORTS = ['ath', 'multiple', 'after_bond'] as const;
+export type BestTokensSort = (typeof BEST_TOKENS_SORTS)[number];
+
+export const ALMOST_BONDED_SORTS = ['progress', 'velocity', 'eta', 'newest'] as const;
+export type AlmostBondedSort = (typeof ALMOST_BONDED_SORTS)[number];
+
+/** Events on the deployer feed (REST). */
+export const DEPLOYER_FEED_EVENTS = ['launch', 'migration'] as const;
+export type DeployerFeedEventType = (typeof DEPLOYER_FEED_EVENTS)[number];
+
+/** Events on the deployer stream. dev_buy and dev_sell are only sent when you list them. */
+export const DEPLOYER_EVENTS = ['launch', 'migration', 'dev_buy', 'dev_sell'] as const;
 export type DeployerEvent = (typeof DEPLOYER_EVENTS)[number];
 
 /** Maximum deployer wallets in one deployer stream subscription. */
 export const DEPLOYER_STREAM_MAX_WALLETS = 500;
+/** Maximum token addresses in one deployer stream subscription. */
+export const DEPLOYER_STREAM_MAX_MINTS = 500;
 
 /** Profile block. Deployers without a public identity have empty strings. */
 export interface DeployerProfileBlock {
@@ -1512,13 +1617,34 @@ export interface DeployerLaunchStats {
   launchpads: Array<{ name: string; count: number }>;
 }
 
-export interface DeployerBondingStats {
-  /** Launches on a launchpad, excluding tokens bonded the moment they launched. */
+/** Rug and buyer counts, on the profile, the leaderboard and every deployer card. */
+export interface DeployerRugStats {
+  rug_count?: number;
+  /** Checked tokens that reached $5K. Smaller ones have nothing to rug. */
+  rug_checked_count?: number;
+  /** Share of all launches. */
+  rug_rate_pct?: number | null;
+  migrated_rug_count?: number;
+  /** Share of the migrated tokens. */
+  migrated_rug_rate_pct?: number | null;
+  tokens_with_tracked_buyers?: number;
+  migrated_checked_count?: number;
+  /** Migrated tokens that no tracked KOL or Smart Money wallet bought. */
+  migrated_without_tracked_buyers?: number;
+  migrated_without_tracked_buyers_pct?: number | null;
+}
+
+export interface DeployerBondingStats extends DeployerRugStats {
+  /** Launches on a launchpad whose curve can be checked on chain. */
   launchpad_launches: number;
   migrated_count: number;
   bonding_count: number;
   unconfirmed_count: number;
-  /** Tokens bonded at launch (launchpads without a curve). Not counted in the bond rate. */
+  /** Launchpads whose curve cannot be checked on chain. Not in the bond rate. */
+  unknown_count?: number;
+  /** Launchpads that start tokens directly in a pool. Not in the bond rate. */
+  no_curve_count?: number;
+  /** Tokens that bonded within 60 seconds of launch. They count like any other bond. */
   instant_bond_count: number;
   bond_rate_pct: number | null;
   /** Bond rate over the last 10 launchpad launches. */
@@ -1531,6 +1657,53 @@ export interface DeployerBondingStats {
   median_time_to_bond_minutes: number | null;
   avg_time_to_bond_minutes: number | null;
   last_bond_at: string | null;
+  /** Like a rug, but 50% to 90% of the rise was lost. */
+  dump_count?: number;
+  last_rug_at?: string | null;
+  tracked_buyers_checked_count?: number;
+}
+
+/** 10 launches in a row. */
+export interface DeployerStretch {
+  launches: number;
+  migrated_count: number;
+  bond_rate_pct: number | null;
+  from: string | null;
+  to: string | null;
+}
+
+export interface DeployerStreaks {
+  longest_migrated: number;
+  longest_not_migrated: number;
+  /** Null below 10 launchpad launches. */
+  best_stretch: DeployerStretch | null;
+  worst_stretch: DeployerStretch | null;
+}
+
+/** What happens to tokens after the bond. A value is null while no token is old enough for it. */
+export interface AfterBondStats {
+  tokens_measured: number;
+  survival_rate_24h_pct: number | null;
+  survival_rate_7d_pct: number | null;
+  reached_2x_rate_24h_pct: number | null;
+  reached_2x_rate_7d_pct: number | null;
+  median_change_24h_pct: number | null;
+  median_peak_multiple: number | null;
+}
+
+/** A GitHub account that creator fees are kept for. */
+export interface FeeShareSocial {
+  platform: string;
+  user_id: string | number;
+}
+
+/** On how many pump.fun tokens the creator fees go to somebody else. */
+export interface DeployerFeeSharingStats {
+  tokens_checked: number;
+  tokens_redirected: number;
+  redirected_rate_pct: number | null;
+  recipient_count?: number;
+  top_recipients: Array<{ address: string; tokens: number; avg_share_pct: number | null; social: FeeShareSocial | null }>;
 }
 
 export interface DeployerPerformance {
@@ -1566,8 +1739,10 @@ export interface DeployerCreatorFees {
   claims_count: number;
   total_claimed: number;
   total_claimed_usd: number | null;
+  /** Claims paid in other tokens. They are not part of the totals. */
+  claims_in_other_tokens?: number;
   last_claim_at: string | null;
-  /** false when the deployer has more tokens than fees were read for. */
+  /** false when not all fee claims could be read. The counts can then be null. */
   complete: boolean;
 }
 
@@ -1614,6 +1789,14 @@ export interface DeployerProfile {
   creator_fees: DeployerCreatorFees | null;
   funding: DeployerFunding | null;
   tracked_wallets: DeployerTrackedWalletsSummary | null;
+  streaks?: DeployerStreaks | null;
+  after_bond_stats?: AfterBondStats | null;
+  fee_sharing_stats?: DeployerFeeSharingStats | null;
+  /**
+   * Parts that were still loading: market, ath, labels, creator_fees. They are
+   * null or a little older in this answer. Ask again after a few seconds.
+   */
+  pending?: string[];
 }
 
 export interface DeployerTokenBonding {
@@ -1622,13 +1805,66 @@ export interface DeployerTokenBonding {
   progress: number | null;
   bonded_at: string | null;
   time_to_bond_minutes: number | null;
-  /** Bonded the moment it launched (launchpad without a curve). */
+  /** Bonded within 60 seconds of launch. */
   instant: boolean | null;
   method: 'launchpad_milestone' | 'pool_migration' | null;
   /** The migration was seen as it happened. */
   detected_live?: boolean | null;
   pool: string | null;
   pool_address?: string | null;
+  /** The bond is proven on chain. */
+  verified?: boolean | null;
+  /** The migration transaction, when known. */
+  migration_tx?: string | null;
+}
+
+/** Rug check of one token. See https://docs.cabalspy.xyz/deployer-profile#rugs */
+export interface DeployerTokenRug {
+  /** small: never reached $5K. nodata: no price data. */
+  status: 'rug' | 'dump' | 'clean' | 'small' | 'nodata';
+  at: string | null;
+  from_market_cap_usd: number | null;
+  to_market_cap_usd: number | null;
+  drop_pct: number | null;
+  /** Share of the rise that was lost. */
+  run_lost_pct: number | null;
+  start_market_cap_usd: number | null;
+  ath_market_cap_usd: number | null;
+}
+
+/** Who receives the creator fees of a pump.fun token. */
+export interface DeployerTokenFeeSharing {
+  /** false: everything goes to the creator. */
+  shared: boolean;
+  /** Share of the creator fees that does not go to the dev's wallet. */
+  redirected_pct: number | null;
+  /** The split cannot be changed any more. */
+  locked: boolean | null;
+  admin: string | null;
+  recipients: Array<{ address: string; share_pct: number; is_deployer: boolean; social: FeeShareSocial | null }>;
+  checked_at: string | null;
+}
+
+/** What happened to one token after its bond. Values are null until their time has passed. */
+export interface DeployerTokenAfterBond {
+  market_cap_at_bond_usd: number | null;
+  market_cap_1h_usd: number | null;
+  change_1h_pct: number | null;
+  market_cap_6h_usd: number | null;
+  change_6h_pct: number | null;
+  market_cap_24h_usd: number | null;
+  change_24h_pct: number | null;
+  market_cap_7d_usd: number | null;
+  change_7d_pct: number | null;
+  /** Not rugged and worth at least half of its market cap at the bond. */
+  survived_24h: boolean | null;
+  survived_7d: boolean | null;
+  /** Highest market cap in the 7 days after the bond. */
+  peak_market_cap_usd: number | null;
+  peak_multiple: number | null;
+  peak_minutes_after_bond: number | null;
+  reached_2x: boolean | null;
+  minutes_to_2x: number | null;
 }
 
 /** Market block. Values can be null right after a migration, before pool trades come in. */
@@ -1651,6 +1887,8 @@ export interface DeployerTokenMarket {
   price_change_24h_pct?: number | null;
   total_fees_usd?: number | null;
   last_trade_at?: string | null;
+  /** The liquidity of a migrated token is gone. The market cap is then 0. */
+  pool_empty?: boolean | null;
 }
 
 /** Share of the supply in percent. The launch_* fields describe the supply at launch. */
@@ -1731,6 +1969,16 @@ export interface DeployerToken {
   security?: DeployerTokenSecurity | null;
   deployer_position?: DeployerPosition | null;
   tracked_wallets?: DeployerTokenTrackedWallets | null;
+  /** Market cap of the very first trade. */
+  start_market_cap_usd?: number | null;
+  /** Null while the token was not checked yet. */
+  rug?: DeployerTokenRug | null;
+  /** Null for tokens that were not read yet, and outside pump.fun. */
+  fee_sharing?: DeployerTokenFeeSharing | null;
+  /** Null for tokens that did not bond, and in the first hour after the bond. */
+  after_bond?: DeployerTokenAfterBond | null;
+  /** What the dev's wallet held within a minute after the launch. */
+  deployer_balance_at_launch?: { amount: number | null; currency: Currency } | null;
 }
 
 /** GET /v1/deployers/tokens */
@@ -1739,6 +1987,8 @@ export interface DeployerTokensResponse {
   blockchain: DeployerChain;
   currency: Currency;
   tokens: DeployerToken[];
+  /** Parts that were still loading: market or ath. */
+  pending?: string[];
 }
 
 export interface DeployerActivityEvent {
@@ -1756,8 +2006,13 @@ export interface DeployerActivityEvent {
   counterparty: string | null;
   protocol: string | null;
   signature: string | null;
-  /** On migrations: the token was bonded the moment it launched. */
-  instant?: boolean;
+  /** Address of the token a trade was paid in or a fee was claimed in. Null for the native coin. */
+  paid_in?: string | null;
+  /** On migrations: the token bonded within 60 seconds of launch. */
+  instant?: boolean | null;
+  /** On migrations: the bond is proven on chain. */
+  verified?: boolean | null;
+  migration_tx?: string | null;
 }
 
 /** GET /v1/deployers/activity */
@@ -1769,12 +2024,18 @@ export interface DeployerActivityResponse {
    * Without `mint`, dev trades, transfers and fee claims are read for the
    * deployer's newest tokens only; launches and migrations cover all tokens.
    */
-  dev_trades_scope: { tokens_read: string[]; note: string };
+  dev_trades_scope: {
+    tokens_read: string[];
+    note: string;
+    /** false while the trades of `pending_tokens` are still loading. Ask again after a few seconds. */
+    complete?: boolean;
+    pending_tokens?: string[];
+  };
   events: DeployerActivityEvent[];
 }
 
 /** Compact deployer card, as returned by tokens/deployer, the feed and the stream. */
-export interface DeployerCard {
+export interface DeployerCard extends DeployerRugStats {
   wallet: string;
   profile?: DeployerProfileBlock;
   tier: DeployerTier;
@@ -1804,7 +2065,10 @@ export interface TokenDeployerResponse {
     launched_at: string | null;
     bonding_status: DeployerTokenStatus;
     ath_market_cap_usd: number | null;
+    rug_status?: DeployerTokenRug['status'] | null;
   }>;
+  /** Parts that were still loading: market, ath or labels. */
+  pending?: string[];
 }
 
 export interface DeployerLeaderboardEntry {
@@ -1819,8 +2083,8 @@ export interface DeployerLeaderboardEntry {
   bonding_stats: Pick<
     DeployerBondingStats,
     | 'launchpad_launches' | 'migrated_count' | 'instant_bond_count' | 'bond_rate_pct'
-    | 'recent_bond_rate_pct' | 'median_time_to_bond_minutes' | 'last_bond_at' | 'trend'
-  >;
+    | 'recent_bond_rate_pct' | 'median_time_to_bond_minutes' | 'last_bond_at' | 'trend' | 'dump_count'
+  > & DeployerRugStats;
   /** Numbers inside the chosen period. */
   period_stats: { launchpad_launches: number; migrated_count: number; bond_rate_pct: number | null };
 }
@@ -1834,11 +2098,13 @@ export interface DeployerLeaderboardResponse {
   /** How many deployers are known on this chain and since when launches are tracked live. */
   coverage: { deployers_known: number; tracking_since: string | null };
   leaderboard: DeployerLeaderboardEntry[];
+  /** When this ranking was made. */
+  updated_at?: string;
 }
 
 /** One launch or migration, on the feed (REST) and as `data` on the deployer stream. */
 export interface DeployerFeedEvent {
-  event: DeployerEvent;
+  event: DeployerFeedEventType;
   /** Launch time or migration time. */
   timestamp: string;
   token: DeployerToken;
@@ -1863,7 +2129,245 @@ export interface DeployerStreamData extends Omit<DeployerFeedEvent, 'event'> {
 
 /** A full message on the deployer stream: rt.on('launch' | 'migration', (msg: DeployerStreamEvent) => ...) */
 export interface DeployerStreamEvent extends GatewayEnvelope<DeployerStreamData> {
-  event: DeployerEvent;
+  event: DeployerFeedEventType;
+}
+
+/** The trade of a dev_buy or dev_sell event. */
+export interface DeployerTrade {
+  /** Unique per trade. */
+  id: string;
+  type: 'buy' | 'sell';
+  signature: string;
+  block: number | null;
+  /** The dev. */
+  wallet: string;
+  /** Differ from wallet when a router or another wallet is involved. */
+  signer: string | null;
+  recipient: string | null;
+  token_amount: number | null;
+  supply_pct: number | null;
+  value: number | null;
+  value_usd: number | null;
+  /** The other side of the trade. */
+  paid_in: { address: string; amount: number | null; native: boolean } | null;
+  price_usd: number | null;
+  price: number | null;
+  market_cap_usd: number | null;
+  price_after_usd: number | null;
+  market_cap_after_usd: number | null;
+  pool: string | null;
+  pool_address: string | null;
+  fees_usd: number | null;
+  seconds_since_launch: number | null;
+  /** More than 1 when the transaction holds several swaps. */
+  swaps_in_transaction: number;
+}
+
+/** What is left of the dev's holding after the trade. Solana only. */
+export interface DeployerTradeHolding {
+  balance_before: number | null;
+  balance_after: number | null;
+  supply_pct_after: number | null;
+  sold_pct?: number | null;
+  sold_all?: boolean | null;
+}
+
+/** `data` of a dev_buy or dev_sell event on the deployer stream. */
+export interface DeployerTradeData {
+  blockchain: DeployerChain;
+  currency: Currency;
+  timestamp: string;
+  trade: DeployerTrade;
+  holding: DeployerTradeHolding | null;
+  token: Omit<DeployerToken, 'bonding' | 'rug'> & {
+    bonding: Pick<DeployerTokenBonding, 'status' | 'bonded_at' | 'instant'>;
+    rug: boolean | null;
+    rug_at: string | null;
+  };
+  deployer: DeployerCard;
+}
+
+/** A dev trade on the deployer stream: rt.on('dev_buy' | 'dev_sell', (msg: DeployerTradeEvent) => ...) */
+export interface DeployerTradeEvent extends GatewayEnvelope<DeployerTradeData> {
+  event: 'dev_buy' | 'dev_sell';
+}
+
+/** The record of a deployer at the end of one day. */
+export interface DeployerDayRecord {
+  tier: DeployerTier | null;
+  tier_confidence: DeployerTierConfidence | null;
+  total_launches: number;
+  launchpad_launches: number;
+  migrated_count: number;
+  bond_rate_pct: number | null;
+  recent_bond_rate_pct: number | null;
+  rug_count: number;
+  rug_rate_pct: number | null;
+  migrated_rug_count?: number;
+  migrated_rug_rate_pct?: number | null;
+}
+
+/** GET /v1/deployers/history. With `date` the answer has `record`, without it `tier_changes` and `history`. */
+export interface DeployerHistoryResponse {
+  wallet: string;
+  blockchain: DeployerChain;
+  first_launch_at: string | null;
+  /** false when the dev has older tokens we do not know. Totals are then lower limits. */
+  complete: boolean;
+  launches_known: number;
+  launches_total: number;
+  days?: number;
+  current_tier?: DeployerTier | null;
+  /** `from` is null on the day of the first launch. */
+  tier_changes?: Array<{ date: string; from: DeployerTier | null; to: DeployerTier | null }>;
+  /** One entry per day: the totals at the end of the day, and what happened that day. */
+  history?: Array<DeployerDayRecord & { date: string; launched: number; migrated: number; rugged: number }>;
+  /** Only with `date`. */
+  date?: string;
+  /** Only with `date`. Null when the dev had not launched yet. */
+  record?: (DeployerDayRecord & { reasons: string[] }) | null;
+}
+
+export type DeployerRelation = 'same_funding_source' | 'funded_this_deployer' | 'funded_by_this_deployer';
+
+/** GET /v1/deployers/linked. Shared funding is a strong hint, not proof that one person runs both wallets. */
+export interface LinkedDeployersResponse {
+  wallet: string;
+  blockchain: DeployerChain;
+  /** The first transfer into the wallet. A service (exchange, bridge) links nobody. */
+  funding: {
+    from: string;
+    tag: string | null;
+    type: 'wallet' | 'service';
+    amount: number | null;
+    currency: Currency | string | null;
+    funded_at: string | null;
+    tx: string | null;
+  } | null;
+  /** All linked wallets, also those beyond `limit`. */
+  linked_count: number;
+  /** All linked wallets together, without the wallet you asked for. */
+  group: { total_launches: number; migrated_count: number; rug_count: number; rugger_count: number } | null;
+  linked_deployers: Array<{
+    relation: DeployerRelation;
+    wallet: string;
+    tier: DeployerTier;
+    tier_confidence: DeployerTierConfidence;
+    total_launches: number;
+    migrated_count: number;
+    bond_rate_pct: number | null;
+    rug_count: number;
+    rug_rate_pct: number | null;
+    last_launch_at: string | null;
+  }>;
+  /** ['funding'] while the funding of the wallet was still loading. */
+  pending?: string[];
+}
+
+/** GET /v1/deployers/best-tokens */
+export interface BestTokensResponse {
+  blockchain: DeployerChain;
+  period: DeployerPeriod;
+  sort: BestTokensSort;
+  tiers: BestTokensTier[];
+  updated_at: string;
+  tokens: Array<{
+    rank: number;
+    mint: string;
+    token_name: string | null;
+    token_symbol: string | null;
+    image_url: string | null;
+    launchpad: string | null;
+    launched_at: string | null;
+    bonded_at: string | null;
+    ath_market_cap_usd: number | null;
+    start_market_cap_usd: number | null;
+    /** All-time high divided by the start market cap. */
+    ath_multiple: number | null;
+    rugged: boolean;
+    kol_count: number | null;
+    smart_count: number | null;
+    after_bond: DeployerTokenAfterBond | null;
+    deployer: { wallet: string; tier: DeployerTier };
+  }>;
+}
+
+/** How far the launches of one tier ran from their start market cap. */
+export interface LaunchMultiples {
+  launches: number;
+  migrated_count: number;
+  bond_rate_pct: number | null;
+  /** Tokens with a start and a highest market cap. */
+  measured: number;
+  reached_2x_pct: number | null;
+  reached_5x_pct: number | null;
+  reached_10x_pct: number | null;
+  reached_50x_pct: number | null;
+  median_multiple: number | null;
+}
+
+/** GET /v1/deployers/stats */
+export interface DeployerStatsResponse {
+  blockchain: DeployerChain;
+  period: DeployerStatsPeriod;
+  updated_at: string;
+  launches: number;
+  /** Launches with a bonding curve. The bond rate uses this number. */
+  launchpad_launches: number;
+  /** Different wallets that launched in the period. */
+  active_deployers: number;
+  migrated_count: number;
+  bond_rate_pct: number | null;
+  median_time_to_bond_minutes: number | null;
+  rug_count: number;
+  rug_rate_pct: number | null;
+  after_bond: AfterBondStats;
+  /** All deployers known on the chain by their tier now, independent of `period`. */
+  deployers_by_tier: Partial<Record<DeployerTier, number>>;
+  launch_multiples_by_tier?: Partial<Record<BestTokensTier, LaunchMultiples>>;
+  /** The 15 launchpads with the most launches. `none` are tokens created directly on a DEX. */
+  launchpads: Array<{
+    name: string;
+    launches: number;
+    migrated_count: number;
+    bond_rate_pct: number | null;
+    rug_count: number;
+    deployers: number;
+  }>;
+}
+
+export interface AlmostBondedToken {
+  mint: string;
+  token_name: string | null;
+  token_symbol: string | null;
+  image_url: string | null;
+  launchpad: string | null;
+  launched_at: string | null;
+  /** Share of the curve that is sold, 0 to 100. */
+  progress_pct: number;
+  /** chain: read from the curve account. */
+  progress_source: 'chain' | 'market_data';
+  /** Percentage points per minute over the last 5 minutes. Null until the token was watched for 30 seconds. */
+  velocity_pct_per_min: number | null;
+  /** Minutes until the bond at this speed. An estimate, not a promise. */
+  eta_minutes: number | null;
+  /** The curve did not rise over the last 5 minutes. */
+  stalled: boolean | null;
+  market_cap_usd: number | null;
+  volume_24h_usd: number | null;
+  holders_count: number | null;
+  /** Only wallet and a null tier when we have no record of the deployer. */
+  deployer: (Partial<Omit<DeployerCard, 'wallet' | 'tier'>> & { wallet: string; tier: DeployerTier | null }) | null;
+}
+
+/** GET /v1/tokens/almost-bonded */
+export interface AlmostBondedResponse {
+  blockchain: AlmostBondedChain;
+  min_progress: number;
+  updated_at: string;
+  /** Tokens that match, also those beyond `limit`. */
+  count: number;
+  tokens: AlmostBondedToken[];
 }
 
 export interface DeployerAddressParams {
@@ -1905,19 +2409,89 @@ export interface DeployerLeaderboardParams {
   tier?: DeployerTier | DeployerTier[];
   /** 1–100. Default: 50 */
   limit?: number;
+  /** next_cursor of the previous page. Valid for 30 minutes. */
+  cursor?: string;
 }
 
 export interface DeployerFeedParams {
   blockchain: DeployerChain;
   /** Default: all */
-  event?: 'all' | DeployerEvent;
+  event?: 'all' | DeployerFeedEventType;
   /** Only deployers at this tier or better. Default: all */
   min_tier?: DeployerMinTier;
-  /** Also list tokens bonded the moment they launched. Default: false */
+  /** Default: true. Kept for compatibility: every bond proven on chain is listed, however fast it was. */
   include_instant?: boolean;
+  /** Only tokens of this launchpad, for example 'pumpfun'. */
+  launchpad?: string;
+  /** Only tokens that at least this many tracked KOL wallets bought. */
+  min_kols?: number;
+  /** Only tokens whose highest market cap reached this many USD. */
+  min_ath_usd?: number;
+  /** Only events from this date (2026-12-20) or time (2026-12-20T10:00:00Z), UTC. */
+  from?: string;
+  /** Only events up to this date (the whole day) or time, UTC. */
+  to?: string;
   /** 1–100. Default: 20 */
   limit?: number;
+  /**
+   * With filters that match rarely a page can hold few or no events while
+   * has_more is true. Go on with the cursor to search further back.
+   */
   cursor?: string;
+}
+
+export interface DeployerHistoryParams extends DeployerAddressParams {
+  /** How many days back, 1–365. Default: 30 */
+  days?: number;
+  /** A day like '2026-12-01'. Returns only the record at the end of that day (UTC). */
+  date?: string;
+}
+
+export interface LinkedDeployersParams extends DeployerAddressParams {
+  /** 1–50. Default: 25 */
+  limit?: number;
+}
+
+export interface BestTokensParams {
+  blockchain: DeployerChain;
+  /** Bonded within this period. Default: 7d */
+  period?: DeployerPeriod;
+  /** Default: ['elite', 'good'] */
+  tier?: 'all' | BestTokensTier | BestTokensTier[];
+  /** Default: ath. multiple: against the start market cap. after_bond: peak against the market cap at the bond. */
+  sort?: BestTokensSort;
+  /** Also list tokens that rugged. Default: false */
+  include_rugged?: boolean;
+  /** 1–100. Default: 20 */
+  limit?: number;
+}
+
+export interface DeployerStatsParams {
+  blockchain: DeployerChain;
+  /** Tokens launched within this period. Default: 7d */
+  period?: DeployerStatsPeriod;
+}
+
+export interface AlmostBondedParams {
+  blockchain: AlmostBondedChain;
+  /** Lowest curve progress in percent, 60–99. Default: 80 */
+  min_progress?: number;
+  /** Highest curve progress in percent. */
+  max_progress?: number;
+  /** Only tokens of deployers at this tier or better. Default: all */
+  min_tier?: DeployerMinTier;
+  /** Default: progress. velocity: fastest first. eta: soonest first. */
+  sort?: AlmostBondedSort;
+  /** false leaves out tokens whose curve has not moved for 5 minutes. Default: true */
+  include_stalled?: boolean;
+  /** Lowest speed in percentage points per minute. */
+  min_velocity?: number;
+  /** Only tokens launched within this many minutes. */
+  max_age_minutes?: number;
+  /** One or more launchpads, for example ['pumpfun', 'meteora-dbc']. */
+  launchpad?: string | string[];
+  /** 1–100. Default: 25 */
+  limit?: number;
 }
 
 function assertDeployerChain(chain: string): void {
@@ -1960,8 +2534,8 @@ async function* iterateItems<T, D>(
  * launch history, the dev's own trading, creator fees and KOL buys.
  * Chains: solana, bnb, base, eth, rh.
  *
- * For launches and migrations as they happen, subscribe to
- * { stream: 'deployer' } on the realtime client.
+ * For launches, migrations and dev trades as they happen, subscribe to
+ * { stream: 'deployer' } on the realtime client, or use client.webhooks.
  */
 export class DeployersResource extends Resource {
   /** GET /v1/deployers/profile — tier, launch and bonding stats, performance, dev trading, fees, funding. */
@@ -2028,6 +2602,58 @@ export class DeployersResource extends Resource {
     return this.client.getRaw<DeployerLeaderboardResponse>('/deployers/leaderboard', leaderboardQuery(params));
   }
 
+  /**
+   * Walks every page: for await (const d of client.deployers.iterateLeaderboard({ ... })).
+   * All pages come from the same version of the ranking. The first 1,000 deployers can be paged.
+   */
+  iterateLeaderboard(params: DeployerLeaderboardParams, maxPages = 100): AsyncGenerator<DeployerLeaderboardEntry, void, void> {
+    leaderboardQuery(params);
+    return iterateItems((cursor) => this.leaderboardRaw({ ...params, cursor }), (d) => d.leaderboard, params.cursor, maxPages);
+  }
+
+  /**
+   * GET /v1/deployers/history — how tier, bond rate and rugs developed day by
+   * day, or with `date` the record as of one past day.
+   */
+  history(params: DeployerHistoryParams): Promise<DeployerHistoryResponse> {
+    return this.historyRaw(params).then((env) => env.data);
+  }
+
+  historyRaw(params: DeployerHistoryParams): Promise<Envelope<DeployerHistoryResponse>> {
+    assertDeployerChain(params.blockchain);
+    return this.client.getRaw<DeployerHistoryResponse>('/deployers/history', { ...params });
+  }
+
+  /** GET /v1/deployers/linked — other deployer wallets that share the funding source. */
+  linked(params: LinkedDeployersParams): Promise<LinkedDeployersResponse> {
+    return this.linkedRaw(params).then((env) => env.data);
+  }
+
+  linkedRaw(params: LinkedDeployersParams): Promise<Envelope<LinkedDeployersResponse>> {
+    assertDeployerChain(params.blockchain);
+    return this.client.getRaw<LinkedDeployersResponse>('/deployers/linked', { ...params });
+  }
+
+  /** GET /v1/deployers/best-tokens — the best bonded tokens of highly rated deployers. */
+  bestTokens(params: BestTokensParams): Promise<BestTokensResponse> {
+    return this.bestTokensRaw(params).then((env) => env.data);
+  }
+
+  bestTokensRaw(params: BestTokensParams): Promise<Envelope<BestTokensResponse>> {
+    return this.client.getRaw<BestTokensResponse>('/deployers/best-tokens', bestTokensQuery(params));
+  }
+
+  /** GET /v1/deployers/stats — launches, bond rate, rugs, tiers and launchpads of a whole chain. */
+  stats(params: DeployerStatsParams): Promise<DeployerStatsResponse> {
+    return this.statsRaw(params).then((env) => env.data);
+  }
+
+  statsRaw(params: DeployerStatsParams): Promise<Envelope<DeployerStatsResponse>> {
+    assertDeployerChain(params.blockchain);
+    assertOne(params.period, DEPLOYER_STATS_PERIODS, 'period');
+    return this.client.getRaw<DeployerStatsResponse>('/deployers/stats', { ...params });
+  }
+
   /** GET /v1/deployers/feed — recent launches and migrations with the deployer card. */
   feed(params: DeployerFeedParams): Promise<DeployerFeedResponse> {
     return this.feedRaw(params).then((env) => env.data);
@@ -2063,9 +2689,305 @@ function leaderboardQuery(params: DeployerLeaderboardParams): Query {
 
 function feedQuery(params: DeployerFeedParams): Query {
   assertDeployerChain(params.blockchain);
-  assertOne(params.event, ['all', ...DEPLOYER_EVENTS], 'event');
+  assertOne(params.event, ['all', ...DEPLOYER_FEED_EVENTS], 'event');
   assertOne(params.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
   return { ...params };
+}
+
+function bestTokensQuery(params: BestTokensParams): Query {
+  assertDeployerChain(params.blockchain);
+  assertOne(params.period, DEPLOYER_PERIODS, 'period');
+  assertOne(params.sort, BEST_TOKENS_SORTS, 'sort');
+  const q: Query = { ...(params as unknown as Record<string, QueryValue>) };
+  q.tier = params.tier === 'all' ? 'all' : assertChoices(params.tier, BEST_TOKENS_TIERS, 'tier');
+  return q;
+}
+
+function almostBondedQuery(params: AlmostBondedParams): Query {
+  if (!(ALMOST_BONDED_CHAINS as readonly string[]).includes(params.blockchain)) {
+    throw new BadRequestError(
+      `Almost bonded tokens are available on ${ALMOST_BONDED_CHAINS.join(', ')} only, not '${params.blockchain}'`,
+      { code: 'invalid_parameter', parameter: 'blockchain', allowed: [...ALMOST_BONDED_CHAINS] },
+    );
+  }
+  assertOne(params.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
+  assertOne(params.sort, ALMOST_BONDED_SORTS, 'sort');
+  const q: Query = { ...(params as unknown as Record<string, QueryValue>) };
+  if (Array.isArray(params.launchpad)) q.launchpad = params.launchpad.join(',');
+  return q;
+}
+
+// ── Webhooks ──────────────────────────────────────────────────────────────
+
+/** Events a webhook can send. almost_bonded: solana, bnb and rh. */
+export const WEBHOOK_EVENTS = ['launch', 'migration', 'rug', 'almost_bonded'] as const;
+export type WebhookEventType = (typeof WEBHOOK_EVENTS)[number];
+
+/** Webhooks one account can have. */
+export const WEBHOOK_MAX_PER_ACCOUNT = 10;
+/** Maximum deployer wallets in one webhook. */
+export const WEBHOOK_MAX_DEPLOYERS = 500;
+
+/** active and paused can be set. disabled is set by CabalSpy when your address keeps failing. */
+export type WebhookStatus = 'active' | 'paused' | 'disabled';
+
+export interface WebhookCreateParams {
+  /** Your address: https on the standard port, with a public domain name. */
+  url: string;
+  /** Default: ['migration'] */
+  events?: 'all' | WebhookEventType[];
+  /** Default: ['solana'] */
+  chains?: 'all' | DeployerChain[];
+  /** Only events of deployers at this tier or better. Default: all */
+  min_tier?: DeployerMinTier;
+  /** Only these deployer wallets, up to 500. */
+  deployers?: string[];
+  /** A name for your own overview. */
+  label?: string;
+}
+
+export interface WebhookUpdateParams extends Partial<WebhookCreateParams> {
+  status?: 'active' | 'paused';
+}
+
+export interface Webhook {
+  id: string;
+  label: string;
+  url: string;
+  status: WebhookStatus;
+  events: WebhookEventType[];
+  chains: DeployerChain[];
+  min_tier: DeployerTier | 'all';
+  /** Empty: every deployer. */
+  deployers: string[];
+  delivered_count: number;
+  /** Events in a row that failed every attempt. */
+  consecutive_failures: number;
+  last_success_at: string | null;
+  last_error: string | null;
+  last_error_at: string | null;
+  created_at: string | null;
+}
+
+/** Only create() and rotateSecret() return the signing secret, so store it. */
+export interface WebhookWithSecret extends Webhook {
+  secret: string;
+}
+
+export interface WebhookDelivery {
+  /** The event id, the same on every attempt. */
+  id: string;
+  event: WebhookEventType;
+  test: boolean;
+  mint: string | null;
+  ok: boolean;
+  /** HTTP status of your answer, null when there was none. */
+  status: number | null;
+  error: string | null;
+  attempts: number;
+  duration_ms: number;
+  at: string;
+}
+
+export interface WebhookDetails extends Webhook {
+  /** The last 50 deliveries, newest first. */
+  recent_deliveries: WebhookDelivery[];
+}
+
+/** `data` of a webhook event: the same token and deployer blocks as the deployer feed. */
+export interface DeployerWebhookData {
+  blockchain: DeployerChain;
+  timestamp?: string | null;
+  /** Null only in a test when there is no recent event to send. */
+  token:
+    | (DeployerToken & {
+        /** On almost_bonded events. */
+        almost_bonded?: Partial<Pick<
+          AlmostBondedToken,
+          'progress_pct' | 'progress_source' | 'velocity_pct_per_min' | 'eta_minutes' | 'holders_count'
+        >>;
+      })
+    | null;
+  deployer: DeployerCard | null;
+}
+
+/** The body of a webhook call. */
+export interface DeployerWebhookEvent {
+  /** The same on every attempt. Use it to skip duplicates. */
+  id: string;
+  event: WebhookEventType;
+  created_at: string;
+  /** true for events sent by webhooks.test(). */
+  test: boolean;
+  data: DeployerWebhookData;
+}
+
+export interface WebhookTestResult extends WebhookDelivery {
+  delivered: boolean;
+  /** The event that was sent. */
+  payload: DeployerWebhookEvent;
+}
+
+function webhookPath(id: string, action = ''): string {
+  if (!id) {
+    throw new BadRequestError('The webhook id is missing', { code: 'missing_parameter', parameter: 'id' });
+  }
+  return `/webhooks/${encodeURIComponent(id)}${action}`;
+}
+
+function webhookBody(params: WebhookUpdateParams): Record<string, unknown> {
+  if (params.events !== undefined && params.events !== 'all') assertChoices(params.events, WEBHOOK_EVENTS, 'events');
+  if (params.chains !== undefined && params.chains !== 'all') assertChoices(params.chains, DEPLOYER_CHAINS, 'chains');
+  assertOne(params.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
+  assertOne(params.status, ['active', 'paused'], 'status');
+  if (params.deployers !== undefined && params.deployers.length > WEBHOOK_MAX_DEPLOYERS) {
+    throw new BadRequestError(
+      `At most ${WEBHOOK_MAX_DEPLOYERS} deployers per webhook, received ${params.deployers.length}`,
+      { code: 'invalid_parameter', parameter: 'deployers' },
+    );
+  }
+  return { ...params };
+}
+
+/**
+ * Deployer webhooks: a signed HTTPS call when a dev launches a token, a token
+ * bonds, gets close to its bond or rugs. Chains: solana, bnb, base, eth, rh.
+ *
+ * Managing webhooks and tests are free, each delivered event costs 1 credit.
+ * Needs your own API key, the public demo cannot use it. Check incoming calls
+ * with verifyWebhookSignature().
+ *
+ * create(), delete() and test() are not repeated after a timeout or a server
+ * error, because the first request may have worked.
+ */
+export class WebhooksResource extends Resource {
+  /** POST /v1/webhooks — the answer contains the signing `secret`. Store it, list() and get() do not show it. */
+  create(params: WebhookCreateParams): Promise<WebhookWithSecret> {
+    if (!params.url) {
+      throw new BadRequestError('url is required', { code: 'missing_parameter', parameter: 'url' });
+    }
+    return this.client.post<WebhookWithSecret>('/webhooks', webhookBody(params), { retry: 'rate-limit' });
+  }
+
+  /** GET /v1/webhooks — your webhooks with status and counters. */
+  async list(): Promise<Webhook[]> {
+    return (await this.client.get<{ webhooks: Webhook[]; limit: number }>('/webhooks')).webhooks;
+  }
+
+  /** GET /v1/webhooks/{id} — one webhook with its last 50 deliveries. */
+  get(id: string): Promise<WebhookDetails> {
+    return this.client.get<WebhookDetails>(webhookPath(id));
+  }
+
+  /** PATCH /v1/webhooks/{id} — change any field, or `status` to 'paused' or 'active'. */
+  update(id: string, changes: WebhookUpdateParams): Promise<Webhook> {
+    return this.client.patch<Webhook>(webhookPath(id), webhookBody(changes));
+  }
+
+  /** DELETE /v1/webhooks/{id} */
+  delete(id: string): Promise<{ id: string; deleted: boolean }> {
+    return this.client.delete<{ id: string; deleted: boolean }>(webhookPath(id), { retry: 'rate-limit' });
+  }
+
+  /** POST /v1/webhooks/{id}/test — sends a recent real event once, marked `test: true`. Free. */
+  test(id: string): Promise<WebhookTestResult> {
+    return this.client.post<WebhookTestResult>(webhookPath(id, '/test'), undefined, { retry: 'rate-limit' });
+  }
+
+  /** POST /v1/webhooks/{id}/rotate-secret — creates a new secret. The old one stops working at once. */
+  rotateSecret(id: string): Promise<WebhookWithSecret> {
+    return this.client.post<WebhookWithSecret>(webhookPath(id, '/rotate-secret'));
+  }
+}
+
+/** Fetch Headers, Node's IncomingHttpHeaders or a plain object. Names are matched in any case. */
+export type WebhookHeaders =
+  | { get(name: string): string | null | undefined }
+  | Record<string, string | string[] | undefined>;
+
+export interface VerifyWebhookSignatureOptions {
+  /** The raw request body, exactly as received. Do not parse and serialize it again. */
+  payload: string | Uint8Array | ArrayBuffer;
+  headers: WebhookHeaders;
+  /** The secret from webhooks.create() or webhooks.rotateSecret(). */
+  secret: string;
+  /** How far the timestamp may be from now, in seconds. Default: 300 */
+  toleranceSeconds?: number;
+}
+
+function webhookHeader(headers: WebhookHeaders, name: string): string | undefined {
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    return (headers as { get(n: string): string | null | undefined }).get(name) ?? undefined;
+  }
+  const record = headers as Record<string, string | string[] | undefined>;
+  const key = Object.keys(record).find((k) => k.toLowerCase() === name);
+  const value = key === undefined ? undefined : record[key];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+/** WebCrypto. Global in browsers, Deno, Bun and Node 19+, a module export in Node 18. */
+async function subtleCrypto(): Promise<SubtleCrypto> {
+  const global = (globalThis as { crypto?: Crypto }).crypto;
+  if (global?.subtle) return global.subtle;
+  const mod = 'node:crypto';
+  const node = (await import(/* webpackIgnore: true */ /* @vite-ignore */ mod)) as { webcrypto: Crypto };
+  return node.webcrypto.subtle;
+}
+
+/**
+ * Checks that a webhook call comes from CabalSpy and returns the parsed event.
+ * Throws WebhookVerificationError when a header is missing, the timestamp is
+ * too far from now or the signature does not match.
+ *
+ *   const event = await verifyWebhookSignature({ payload: rawBody, headers: req.headers, secret });
+ *   if (event.event === 'rug') alert(event.data.token);
+ */
+export async function verifyWebhookSignature(options: VerifyWebhookSignatureOptions): Promise<DeployerWebhookEvent> {
+  const { headers, secret } = options;
+  const fail = (message: string, code: string) => new WebhookVerificationError(message, { code });
+  if (!secret) throw fail('Missing webhook secret', 'missing_secret');
+
+  const timestamp = webhookHeader(headers, 'x-cabalspy-timestamp');
+  const signature = webhookHeader(headers, 'x-cabalspy-signature');
+  if (!timestamp || !signature) {
+    throw fail('Missing X-CabalSpy-Timestamp or X-CabalSpy-Signature header', 'missing_headers');
+  }
+  if (!/^\d+$/.test(timestamp)) throw fail('Invalid X-CabalSpy-Timestamp', 'invalid_timestamp');
+  const tolerance = options.toleranceSeconds ?? 300;
+  // Written so that a tolerance of NaN is refused, not accepted.
+  if (!(Math.abs(Date.now() / 1000 - Number(timestamp)) <= tolerance)) {
+    throw fail('The webhook timestamp is too far from now', 'timestamp_out_of_range');
+  }
+
+  const encoder = new TextEncoder();
+  const body =
+    typeof options.payload === 'string'
+      ? encoder.encode(options.payload)
+      : options.payload instanceof Uint8Array
+        ? options.payload
+        : new Uint8Array(options.payload);
+  const prefix = encoder.encode(`${timestamp}.`);
+  const signed = new Uint8Array(prefix.length + body.length);
+  signed.set(prefix, 0);
+  signed.set(body, prefix.length);
+
+  const given = /^sha256=([0-9a-f]{64})$/i.exec(signature.trim())?.[1];
+  if (!given) throw fail('Invalid X-CabalSpy-Signature', 'invalid_signature');
+  const mac = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) mac[i] = Number.parseInt(given.slice(i * 2, i * 2 + 2), 16);
+
+  const subtle = await subtleCrypto();
+  const key = await subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  // verify() compares in constant time.
+  if (!(await subtle.verify('HMAC', key, mac, signed))) {
+    throw fail('The webhook signature does not match', 'invalid_signature');
+  }
+
+  try {
+    return JSON.parse(new TextDecoder().decode(body)) as DeployerWebhookEvent;
+  } catch {
+    throw fail('The webhook body is not valid JSON', 'invalid_payload');
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2100,8 +3022,8 @@ export interface GatewayAck {
 /**
  * tx: trades by tracked wallets. Event: position_update
  *
- * Unlike the REST endpoints, these events carry market cap and unrealized PNL
- * on every chain, not just Solana.
+ * These events carry market cap and unrealized PNL on every chain. On REST the
+ * unrealized PNL of a position is filled on Solana only.
  */
 export interface TxSubscription<C extends Chain = Chain> {
   stream: 'tx';
@@ -2140,6 +3062,10 @@ export interface SignalSubscription {
   include_wallets?: string[];
   exclude_wallets?: string[];
   min_win_rate?: number;
+  /** Only tokens at least this many hours old, measured from the first tracked buy. */
+  min_token_age?: number;
+  /** Only tokens at most this many hours old. */
+  max_token_age?: number;
 }
 
 /** bundle: KOL bundles. Events: init, kol_bundle. Solana only. */
@@ -2160,6 +3086,13 @@ export interface HolderSubscription<C extends Chain = Chain> {
   token?: string;
   /** Default: every wallet type of that chain. */
   wallet_types?: WalletTypeFor<C>[];
+  /**
+   * full (default) sends trades and an update every time the market cap moves.
+   * events sends trades only and uses the fewest credits.
+   */
+  mode?: 'full' | 'events';
+  /** Between 1 and 30 seconds. At most one market cap update per token in that time. Only with mode 'full'. */
+  mc_interval?: number;
 }
 
 /** balance: native balance of a wallet. Events: init, balance_update */
@@ -2183,8 +3116,9 @@ export interface CallSubscription {
 }
 
 /**
- * deployer: token launches and migrations with the deployer's tier and track
- * record. Events: launch, migration (data is DeployerStreamData). One
+ * deployer: token launches, migrations and dev trades with the deployer's tier
+ * and track record. Events: launch, migration (data is DeployerStreamData),
+ * dev_buy, dev_sell (data is DeployerTradeData). One
  * subscription per chain: subscribing to the same chain again replaces its
  * filters. Each delivered event costs 1 credit.
  */
@@ -2192,13 +3126,17 @@ export interface DeployerSubscription {
   stream: 'deployer';
   /** '*' for every chain. Default: '*' */
   blockchain?: DeployerChain | '*';
-  /** Default: both. */
+  /** Default: launch and migration. dev_buy and dev_sell are only sent when you list them. */
   events?: DeployerEvent[];
   /** Only deployers at this tier or better. Default: all */
   min_tier?: DeployerMinTier;
   /** Only these deployer wallets, up to 500. */
   deployers?: string[];
-  /** Also send migrations of tokens bonded the moment they launched. Default: false */
+  /** Only these tokens, up to 500 addresses. Applies to every event. */
+  mints?: string[];
+  /** Dev trades only: leave out trades below this value in USD, and trades whose value is unknown. Default: 0 */
+  min_value_usd?: number;
+  /** false leaves out tokens that bonded within 60 seconds of launch. Default: true */
   include_instant?: boolean;
 }
 
@@ -2257,6 +3195,7 @@ export class CabalSpyRealtime {
   private ws: MinimalWebSocket | null = null;
   private readonly opts: Required<Omit<RealtimeOptions, 'WebSocketImpl'>> & { WebSocketImpl?: unknown };
   private readonly subs = new Map<string, Subscription>();
+  private readonly channels = new Set<string>();
   private readonly handlers = new Map<string, Set<Handler<never>>>();
   private reconnectAttempt = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -2288,7 +3227,7 @@ export class CabalSpyRealtime {
   /**
    * Registers an event handler. Gateway events:
    *   position_update | wallet_count | signal | kol_bundle | holder_update |
-   *   balance_update | init | call | launch | migration
+   *   balance_update | init | call | launch | migration | dev_buy | dev_sell
    * SDK events: 'open' | 'close' | 'error' | 'ack' | 'message'
    */
   on<T = unknown>(event: string, handler: Handler<T>): this {
@@ -2319,7 +3258,7 @@ export class CabalSpyRealtime {
     }
   }
 
-  /** Connects and resolves once the gateway has sent 'connected'. */
+  /** Connects and resolves once the socket is open. */
   connect(): Promise<void> {
     this.closedByUser = false;
     const WS = (this.opts.WebSocketImpl ?? (globalThis as { WebSocket?: unknown }).WebSocket) as
@@ -2347,6 +3286,7 @@ export class CabalSpyRealtime {
         this.emit('open', undefined);
         // Restore subscriptions after a reconnect.
         for (const sub of this.subs.values()) this.send({ op: 'subscribe', ...sub });
+        for (const channel of this.channels) this.send({ op: 'subscribe', channel });
         if (!settled) {
           settled = true;
           resolve();
@@ -2473,7 +3413,15 @@ export class CabalSpyRealtime {
 
   /** Channel shorthand, for example 'tx.solana.kol.*' or 'bundle.solana.<MINT>'. */
   subscribeChannel(channel: string): this {
+    this.channels.add(channel);
     this.send({ op: 'subscribe', channel });
+    return this;
+  }
+
+  /** Ends a subscription made with `subscribeChannel()`. */
+  unsubscribeChannel(channel: string): this {
+    this.channels.delete(channel);
+    this.send({ op: 'unsubscribe', channel });
     return this;
   }
 
@@ -2483,6 +3431,12 @@ export class CabalSpyRealtime {
         ? ({ ...sub, blockchain: '*' } as Subscription)
         : sub;
     this.subs.delete(CabalSpyRealtime.key(normalized));
+    // The same subscription may have been made with subscribeChannel().
+    const n = normalized as unknown as Record<string, unknown>;
+    const head = [n.stream, n.blockchain ?? 'solana', n.type].filter(Boolean).join('.');
+    const target = n.token ?? n.wallet;
+    if (target && target !== '*') this.channels.delete(`${head}.${target}`);
+    else for (const c of [head, `${head}.*`]) this.channels.delete(c);
     this.send({ op: 'unsubscribe', ...normalized });
     return this;
   }
@@ -2520,6 +3474,15 @@ function describeWsEvent(ev: unknown): string {
   );
 }
 
+function assertMcInterval(interval: number | undefined): void {
+  if (interval !== undefined && (interval < 1 || interval > 30)) {
+    throw new BadRequestError('mc_interval must be between 1 and 30', {
+      code: 'invalid_parameter',
+      parameter: 'mc_interval',
+    });
+  }
+}
+
 function validateSubscription(sub: Subscription): void {
   const s = sub as unknown as Record<string, unknown>;
 
@@ -2532,13 +3495,7 @@ function validateSubscription(sub: Subscription): void {
         allowed: ['solana'],
       });
     }
-    const interval = s.mc_interval as number | undefined;
-    if (interval !== undefined && (interval < 1 || interval > 30)) {
-      throw new BadRequestError('mc_interval must be between 1 and 30', {
-        code: 'invalid_parameter',
-        parameter: 'mc_interval',
-      });
-    }
+    assertMcInterval(sub.mc_interval);
     return;
   }
 
@@ -2559,6 +3516,18 @@ function validateSubscription(sub: Subscription): void {
         `At most ${DEPLOYER_STREAM_MAX_WALLETS} deployers per subscription, received ${sub.deployers.length}`,
         { code: 'invalid_parameter', parameter: 'deployers' },
       );
+    }
+    if (sub.mints !== undefined && sub.mints.length > DEPLOYER_STREAM_MAX_MINTS) {
+      throw new BadRequestError(
+        `At most ${DEPLOYER_STREAM_MAX_MINTS} mints per subscription, received ${sub.mints.length}`,
+        { code: 'invalid_parameter', parameter: 'mints' },
+      );
+    }
+    if (sub.min_value_usd !== undefined && !(sub.min_value_usd >= 0)) {
+      throw new BadRequestError('min_value_usd must be 0 or higher', {
+        code: 'invalid_parameter',
+        parameter: 'min_value_usd',
+      });
     }
     return;
   }
@@ -2588,6 +3557,11 @@ function validateSubscription(sub: Subscription): void {
         allowed: [...WALLET_TYPES_BY_CHAIN[chain]],
       });
     }
+  }
+
+  if (sub.stream === 'holder') {
+    assertOne(sub.mode, ['full', 'events'], 'mode');
+    assertMcInterval(sub.mc_interval);
   }
 
   if (sub.stream === 'balance' && !s.wallet) {

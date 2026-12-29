@@ -17,7 +17,7 @@
  *    profit, and check `still_holding` before showing it to a user.
  */
 
-import type { Chain, Currency, WalletType } from './index';
+import type { BundleResponse, Chain, Currency, WalletType } from './index';
 
 /** Parses the "YYYY-MM-DD HH:MM:SS" timestamps the API returns inside `data`, as UTC. */
 export function parseApiDate(value: string | null | undefined): Date | null {
@@ -51,11 +51,8 @@ export interface WalletProfile {
 
 /**
  * Token block as returned by tokens/stats, tokens/holders and tokens/transactions.
- *
- * The USD fields are populated only where the endpoint passes the native price
- * into the market cap builder. As of writing, tokens/holders does; tokens/stats
- * and tokens/transactions do not, so `market_cap_usd`, `price_usd` and
- * `sol_price_usd` come back null there even on Solana.
+ * Market cap and price are filled on every chain. They are null when neither a
+ * live value nor a tracked trade is available.
  */
 export interface TokenBlock {
   blockchain: Chain;
@@ -64,12 +61,19 @@ export interface TokenBlock {
   token_name: string;
   token_supply: number;
   token_decimals: number;
-  /** Native currency. Solana only on REST; null on other chains. */
+  /** Native currency of the chain. */
   market_cap: number | null;
   market_cap_usd: number | null;
   market_cap_currency: Currency | null;
   price: number | null;
   price_usd: number | null;
+  /** live, or last_trade when the value comes from the newest tracked trade. */
+  market_cap_source?: 'live' | 'last_trade' | null;
+  /** Unix seconds of the market cap value. */
+  market_cap_updated_at?: number | null;
+  /** USD price of the chain's native currency. */
+  native_price_usd?: number | null;
+  /** SOL price in USD, on Solana. Use native_price_usd. */
   sol_price_usd: number | null;
   pool?: string | null;
   on_curve?: boolean | null;
@@ -159,6 +163,8 @@ export interface TotalHolders {
   smart_count: number;
   whale_count: number;
   still_holding_count: number;
+  /** Insiders that hold the token now, an estimate from on-chain behavior. Null when unknown. */
+  insider_count?: number | null;
 }
 
 export interface TotalHoldings {
@@ -468,6 +474,10 @@ export interface HolderPosition {
   last_activity_at?: string | null;
 }
 
+/**
+ * init and position_update on the holder channel: every holder of a token.
+ * For holder_update, one wallet that just traded, use HolderUpdateEvent.
+ */
 export interface HolderPositionUpdate {
   success: true;
   channel: string;
@@ -482,8 +492,182 @@ export interface HolderPositionUpdate {
       wallet: string;
       wallet_type: WalletType;
       win_rate: number | null;
+      profile?: StreamProfile;
       position: HolderPosition;
     }>;
+  };
+  meta: GatewayMeta;
+}
+
+/** Wallet profile as sent on the holder, signal and balance streams. */
+export interface StreamProfile {
+  name: string;
+  image_url: string | null;
+  twitter: string;
+  telegram: string;
+  blockchain: Chain;
+  currency: Currency;
+  type: WalletType;
+}
+
+/** holder_update on the holder channel: the holder that just traded, and the trade. */
+export interface HolderUpdateEvent {
+  success: true;
+  channel: string;
+  event: 'holder_update';
+  data: {
+    trigger?: string;
+    blockchain: Chain;
+    mint: string;
+    token: StreamToken;
+    holder: {
+      wallet: string;
+      wallet_type: WalletType;
+      win_rate: number | null;
+      profile: StreamProfile | null;
+      position: HolderPosition;
+    };
+    transaction: {
+      signature: string;
+      slot: number | null;
+      action: 'buy' | 'sell';
+      transaction_type?: 'buy' | 'sell';
+      created_at: string | null;
+      token_amount: number | null;
+      value: { currency: Currency; amount: number | null; amount_usd: number | null };
+    };
+  };
+  meta: GatewayMeta;
+}
+
+/** Token block on the holder and signal streams. */
+export interface StreamToken {
+  mint: string;
+  blockchain?: Chain;
+  symbol: string;
+  name: string;
+  supply: number | null;
+  decimals: number | null;
+  market_cap: number | null;
+  market_cap_usd: number | null;
+  market_cap_currency: Currency | null;
+  price?: number | null;
+  price_usd?: number | null;
+  native_price_usd?: number | null;
+  pool: string | null;
+  on_curve: boolean | null;
+  /** Solana only. */
+  bonding_curve_progress: number | null;
+}
+
+/** Thresholds of one wallet type on a signal, as you configured them. */
+export interface SignalThresholdBlock {
+  min_buy: number | null;
+  entry_at: number[];
+  exit_at: number[];
+  max_wallet_buy: number | null;
+}
+
+/** Wallets of one type inside a signal. */
+export interface SignalClusterBlock {
+  qualifying: number;
+  sold: number;
+  holding: number;
+}
+
+/** signal: rt.on('signal', (msg: SignalEvent) => ...). Fields ending in _sol carry the native currency. */
+export interface SignalEvent {
+  success: true;
+  channel: string;
+  event: 'signal';
+  data: {
+    signal_kind: 'entry' | 'exit';
+    blockchain: Chain;
+    wallet_types: WalletType[];
+    mint: string;
+    token: StreamToken;
+    threshold: {
+      fired_on: string;
+      exit_type: string | null;
+      exit_remaining: number | null;
+      currency: Currency;
+      kol?: SignalThresholdBlock;
+      smart?: SignalThresholdBlock;
+    };
+    cluster: {
+      kol?: SignalClusterBlock;
+      smart?: SignalClusterBlock;
+      qualifying_total: number;
+      total_invested: number;
+      total_invested_usd: number | null;
+      unrealized_pnl_sol: number | null;
+      unrealized_pnl_usd: number | null;
+      unrealized_pnl_pct: number | null;
+      currency: Currency;
+    };
+    trigger: {
+      wallet: string;
+      action: 'buy' | 'sell';
+      value: number | null;
+      signature: string | null;
+      created_at: string | null;
+    };
+    wallets: Array<{
+      wallet: string;
+      wallet_type: WalletType;
+      win_rate: number | null;
+      profile: StreamProfile | null;
+      invested: number;
+      invested_usd: number | null;
+      max_single_buy: number;
+      buy_txn: number;
+      sell_txn: number;
+      sold_value: number;
+      sold: boolean;
+      bag_pct: number | null;
+      first_buy_at: string | null;
+      entry_market_cap: number | null;
+      entry_market_cap_usd: number | null;
+      unrealized_pnl_sol: number | null;
+      unrealized_pnl_usd?: number | null;
+      unrealized_pnl_pct: number | null;
+    }>;
+  };
+  meta: GatewayMeta;
+}
+
+/** kol_bundle: rt.on('kol_bundle', (msg: KolBundleEvent) => ...). Same shape as bundle.get(). */
+export interface KolBundleEvent {
+  success: true;
+  channel: string;
+  event: 'kol_bundle';
+  data: BundleResponse;
+  meta: GatewayMeta;
+}
+
+/** balance_update: rt.on('balance_update', (msg: BalanceUpdateEvent) => ...) */
+export interface BalanceUpdateEvent {
+  success: true;
+  channel: string;
+  event: 'balance_update';
+  data: {
+    blockchain: Chain;
+    wallet: string;
+    profile: StreamProfile | null;
+    balance: {
+      currency: Currency;
+      amount: number;
+      /** Smallest unit, as a string because it can be larger than a safe integer. */
+      amount_raw: string;
+      amount_usd: number | null;
+      decimals: number;
+      symbol: string;
+      name: string;
+      previous_amount: number | null;
+      previous_amount_raw: string | null;
+      /** Unix milliseconds. */
+      updated_at: number;
+    };
   };
   meta: GatewayMeta;
 }

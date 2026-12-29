@@ -1,8 +1,8 @@
 # CabalSpy SDK — KOL, smart money and token deployer tracking API
 
-Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, Base, BNB Chain, Ethereum, Robinhood Chain and Elysium**.
+Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
 
-Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind any launch: tier, bond rate, dev selling and creator fees. Full v1 REST coverage plus eight WebSocket streams.
+Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees. REST, eight WebSocket streams and signed webhooks.
 
 ```bash
 npm install cabalspy
@@ -12,7 +12,7 @@ npm install cabalspy
 
 ## Try it without signing up
 
-The public demo key works on every endpoint and the realtime gateway, no account needed:
+The public demo key works on every endpoint except webhooks and on the realtime gateway, no account needed:
 
 ```ts
 import { CabalSpy } from 'cabalspy';
@@ -82,6 +82,7 @@ rt.on('signal',          (msg) => console.log('signal', msg.data));
 rt.on('kol_bundle',      (msg) => console.log('bundle', msg.data));
 rt.on('call',            (msg) => console.log('call', msg.data.tier_label, msg.data.token.symbol));
 rt.on('migration',       (msg) => console.log('migration', msg.data.token.token_symbol, msg.data.deployer.tier));
+rt.on('dev_sell',        (msg) => console.log('dev sold', msg.data.token.token_symbol, msg.data.trade.value_usd));
 
 await rt.connect();
 
@@ -94,7 +95,12 @@ rt.subscribe({
 });
 rt.subscribe({ stream: 'call', blockchain: 'solana', tiers: ['good'] }); // or omit blockchain for every chain
 rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' }); // every chain
+rt.subscribe({ stream: 'deployer', blockchain: 'solana', events: ['dev_sell'], min_value_usd: 100 });
+rt.subscribe({ stream: 'holder', blockchain: 'solana', token: 'MINT_ADDRESS', mode: 'full', mc_interval: 5 });
 ```
+
+Every delivered event costs credits. On the `holder` and `bundle` streams `mode: 'events'` leaves out the updates that
+only follow the market cap, and `mc_interval` (1 to 30 seconds) slows them down.
 
 ## Chain coverage
 
@@ -109,19 +115,11 @@ rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' }); /
 
 ### KOL tracking API for Solana
 
-The deepest coverage of the six. Solana is the only chain with `whale` wallets, live market cap and unrealized PnL, pump.fun bonding curve progress, and the `bundle` stream that detects KOL wallets buying through Jito bundles alongside side wallets.
+The deepest coverage of the six. Solana is the only chain with `whale` wallets, unrealized PnL on REST, pump.fun bonding curve progress, and the `bundle` stream that detects KOL wallets buying through Jito bundles alongside side wallets.
 
 ```ts
 await client.signals.list({ blockchain: 'solana', type: 'kol', mode: 'cluster', min_wallets: 5 });
 await client.bundle.get({ mint: 'MINT_ADDRESS' });
-```
-
-### KOL tracking API for Base
-
-Base carries both `kol` and `smart` wallets. Contract addresses are EVM format, values are denominated in ETH.
-
-```ts
-await client.transactions.latest({ blockchain: 'base', type: 'smart', limit: 50 });
 ```
 
 ### KOL tracking API for BNB Chain
@@ -130,6 +128,14 @@ BNB Chain carries `kol` and `smart` wallets, denominated in BNB.
 
 ```ts
 await client.wallets.leaderboard({ blockchain: 'bnb', type: 'kol', period: '7d' });
+```
+
+### KOL tracking API for Base
+
+Base carries both `kol` and `smart` wallets. Contract addresses are EVM format, values are denominated in ETH.
+
+```ts
+await client.transactions.latest({ blockchain: 'base', type: 'smart', limit: 50 });
 ```
 
 ### KOL and smart money tracking API for Ethereum
@@ -148,6 +154,14 @@ Robinhood Chain is Robinhood's Ethereum L2 on the Arbitrum Orbit stack, live sin
 await client.transactions.volume({ blockchain: 'rh', type: 'kol', hours: 24 });
 ```
 
+### KOL and smart money tracking API for Elysium
+
+Elysium, the Hyperliquid L2, carries `kol` and `smart` wallets, denominated in HYPE.
+
+```ts
+await client.wallets.leaderboard({ blockchain: 'elysium', type: 'kol', period: '7d' });
+```
+
 The wallet type is bound to the chain at the type level, so invalid combinations fail to compile:
 
 ```ts
@@ -155,15 +169,13 @@ client.wallets.list({ blockchain: 'eth', type: 'whale' });
 //                                       ~~~~ Type '"whale"' is not assignable to type '"kol" | "smart"'
 ```
 
-> **Market cap availability differs between REST and websocket.**
+> **Market cap and unrealized PnL**
 >
-> On the **REST API**, `market_cap*`, `price*`, `unrealized_pnl_*` and `remaining_*` are populated for
-> Solana only. On `bnb`, `base`, `eth` and `rh` they come back as `null`. Realized PNL, invested amounts,
-> holdings and counters are available on every chain.
+> Market cap and price are filled on every chain, on the token endpoints and on the websocket gateway.
 >
-> On the **websocket gateway**, the same fields are populated on every chain, because the gateway runs its
-> own multichain price service. A `position_update` for a Base wallet carries a real `unrealized_pnl_usd`,
-> while the equivalent REST call returns `null`.
+> Unrealized PnL (`unrealized_pnl_*`) and remaining value (`remaining_*`) of a position are filled on Solana only over
+> **REST** and are `null` on the other chains. The **websocket gateway** fills them on every chain. Realized PnL,
+> invested amounts, holdings and counters are available everywhere.
 >
 > One further difference: REST zeroes `unrealized_pnl_*` once a position is fully sold, the gateway does
 > not — over websocket a closed position keeps reporting the negative of its open cost basis.
@@ -197,6 +209,8 @@ defaults to 500 and caps at 1000. Batch requests take at most 100 addresses.
 | `tokens.stats({ blockchain, mint, type? })` | `GET /v1/tokens/stats` |
 | `tokens.holders({ blockchain, mint, type?, limit?, cursor? })` | `GET /v1/tokens/holders` |
 | `tokens.batch({ blockchain, type, mints, fields? })` | `POST /v1/tokens/batch` |
+| `tokens.deployer({ blockchain, mint })` | `GET /v1/tokens/deployer`, see [Deployers](#deployers) |
+| `tokens.almostBonded({ blockchain, min_progress?, max_progress?, min_tier?, sort?, include_stalled?, min_velocity?, max_age_minutes?, launchpad?, limit? })` | `GET /v1/tokens/almost-bonded` |
 
 Omitting `type` merges all wallet types of that chain. Batch takes at most 100 mints.
 
@@ -208,7 +222,15 @@ you already have. A poll that finds no new trade costs 0 credits. The bound is i
 deduplicate by `tx_signature`:
 
 ```ts
-const res = await cabalspy.tokens.transactions({ blockchain: 'solana', mint, since: lastCreatedAt });
+const res = await client.tokens.transactions({ blockchain: 'solana', mint, since: lastCreatedAt });
+```
+
+**Almost bonded tokens** are close to completing their bonding curve. Chains: `solana`, `bnb`, `rh`. Each token has its
+progress, speed, estimated minutes left and the record of its deployer:
+
+```ts
+const { tokens } = await client.tokens.almostBonded({ blockchain: 'solana', sort: 'eta', min_tier: 'moderate' });
+for (const t of tokens) console.log(t.token_symbol, t.progress_pct, '%', t.eta_minutes, 'min', t.deployer?.tier);
 ```
 
 ### Transactions / feed
@@ -245,15 +267,16 @@ Setting any gated filter (`kol`, `smart`, `kol_min_buy`, `kol_exit`, `include_wa
 | `calls.iterate({ ... })` | every page of `GET /v1/calls` |
 | `calls.stats({ period?, blockchain?, tier? })` | `GET /v1/calls/stats` |
 
-- Chains: `solana`, `bnb`, `eth`, `rh` (no calls on `base`)
+- Chains: `solana`, `bnb`, `eth`, `rh` (no calls on `base` and `elysium`)
 - Tiers: `gamble`, `moderate`, `good`, `big`, `whale` (`big` and `whale` on Solana only)
 - `performance.status` is `pending` for about two days, until the call has been measured over 24 h
 
 ### Deployers
 
-Look up the wallet that created a token before you buy: its tier, how often its launches migrate, whether the dev
-dumps their own tokens, creator fees, funding source and which KOLs bought in. Chains: `solana`, `bnb`, `base`,
-`eth`, `rh`.
+380,000+ token deployer wallets and 2.7M+ tracked launches. Look up the wallet that created a token before you buy: its
+tier, how often its launches migrate and rug, whether the dev dumps their own tokens, creator fees, funding source and
+which KOLs bought in. Chains: `solana`, `bnb`, `base`, `eth`, `rh`. Tiers from the bond history exist on `solana`, `bnb`
+and `rh`; on `base` and `eth` a deployer is `unrated` or `rugger`.
 
 ```ts
 // Who created this token, and how good is their track record?
@@ -265,6 +288,18 @@ const profile = await client.deployers.profile({ blockchain: 'solana', address: 
 for await (const e of client.deployers.iterateActivity({ blockchain: 'solana', address: deployer.wallet, types: ['dev_sell'] })) {
   console.log(e.timestamp, e.token_symbol, e.supply_pct, '% of supply');
 }
+
+// A new wallet is often not a new dev: who else was funded from the same source?
+const { linked_count, group } = await client.deployers.linked({ blockchain: 'solana', address: deployer.wallet });
+console.log(linked_count, 'linked wallets,', group?.rug_count ?? 0, 'rugs');
+
+// Since when is this dev good?
+const { tier_changes } = await client.deployers.history({ blockchain: 'solana', address: deployer.wallet, days: 90 });
+
+// What the best devs produced, and the baseline of the whole chain
+const best = await client.deployers.bestTokens({ blockchain: 'solana', period: '30d', sort: 'after_bond' });
+const chain = await client.deployers.stats({ blockchain: 'solana', period: '7d' });
+console.log(chain.launches, 'launches,', chain.bond_rate_pct, '% bonded');
 
 // Best deployers this week, and live migrations by good devs
 const board = await client.deployers.leaderboard({ blockchain: 'solana', period: '7d', tier: ['elite', 'good'] });
@@ -279,16 +314,70 @@ rt.subscribe({ stream: 'deployer', blockchain: 'solana', events: ['migration'], 
 | `deployers.activity({ blockchain, address, types?, mint?, limit?, cursor? })` | `GET /v1/deployers/activity` |
 | `deployers.iterateActivity({ ... })` | every page, event by event |
 | `tokens.deployer({ blockchain, mint })` (alias `deployers.forToken`) | `GET /v1/tokens/deployer` |
-| `deployers.leaderboard({ blockchain, sort?, period?, tier?, limit? })` | `GET /v1/deployers/leaderboard` |
-| `deployers.feed({ blockchain, event?, min_tier?, include_instant?, limit?, cursor? })` | `GET /v1/deployers/feed` |
+| `deployers.history({ blockchain, address, days?, date? })` | `GET /v1/deployers/history` |
+| `deployers.linked({ blockchain, address, limit? })` | `GET /v1/deployers/linked` |
+| `deployers.leaderboard({ blockchain, sort?, period?, tier?, limit?, cursor? })` | `GET /v1/deployers/leaderboard` |
+| `deployers.iterateLeaderboard({ ... })` | every page, deployer by deployer |
+| `deployers.bestTokens({ blockchain, period?, tier?, sort?, include_rugged?, limit? })` | `GET /v1/deployers/best-tokens` |
+| `deployers.stats({ blockchain, period? })` | `GET /v1/deployers/stats` |
+| `deployers.feed({ blockchain, event?, min_tier?, launchpad?, min_kols?, min_ath_usd?, from?, to?, limit?, cursor? })` | `GET /v1/deployers/feed` |
 | `deployers.iterateFeed({ ... })` | every page, event by event |
 
-- Tiers: `elite`, `good`, `moderate`, `rising`, `cold`, `new`, `unrated`
-- Token status: `bonding`, `migrated`, `unconfirmed`, `no_launchpad`
+- Tiers: `elite`, `good`, `moderate`, `rising`, `cold`, `new`, `unrated`, `rugger` (more than 75% of all launches rugged)
+- Every bond proven on chain counts, however fast it was. `elite` also needs a record without a single rug
+- Token status: `bonding`, `migrated`, `unconfirmed`, `unknown`, `no_curve`, `no_launchpad`
 - Activity types: `launch`, `migration`, `dev_buy`, `dev_sell`, `dev_transfer_in`, `dev_transfer_out`, `fee_claim`
-- Stream: `{ stream: 'deployer', blockchain?, events?, min_tier?, deployers?, include_instant? }`, events `launch` and
-  `migration`, up to 500 deployer wallets per subscription, 1 credit per delivered event
+- Stream: `{ stream: 'deployer', blockchain?, events?, min_tier?, deployers?, mints?, min_value_usd?, include_instant? }`,
+  events `launch`, `migration`, `dev_buy` and `dev_sell` (dev trades only when you list them), up to 500 deployer wallets
+  and 500 tokens per subscription, 1 credit per delivered event
+- When `pending` is not empty, parts of the answer were still loading. Ask again after a few seconds
 - Timestamps on these endpoints are ISO 8601 UTC
+
+### Webhooks
+
+Get a signed HTTPS call when a dev launches a token (`launch`), a token bonds (`migration`), gets close to its bond
+(`almost_bonded`: `solana`, `bnb`, `rh`) or rugs (`rug`), without an open connection. Each delivered event costs 1 credit,
+managing webhooks and tests are free. An account can have 10 webhooks. The public demo cannot use them.
+
+```ts
+const hook = await client.webhooks.create({
+  url: 'https://yourapp.com/hooks/cabalspy',
+  events: ['migration', 'rug'],
+  chains: ['solana', 'bnb'],
+  min_tier: 'good',
+});
+await saveSecret(hook.id, hook.secret); // the secret is shown only here
+```
+
+Check the signature of every call before you trust it. Pass the raw body, not parsed JSON:
+
+```ts
+import { verifyWebhookSignature } from 'cabalspy';
+
+export async function POST(request: Request) {
+  const payload = await request.text();
+  try {
+    const event = await verifyWebhookSignature({ payload, headers: request.headers, secret: process.env.CABALSPY_WEBHOOK_SECRET! });
+    if (event.event === 'rug') console.log('rug', event.data.token?.token_symbol, event.data.deployer?.wallet);
+    return new Response(null, { status: 204 });
+  } catch {
+    return new Response(null, { status: 400 });
+  }
+}
+```
+
+| Method | Endpoint |
+|---|---|
+| `webhooks.create({ url, events?, chains?, min_tier?, deployers?, label? })` | `POST /v1/webhooks` |
+| `webhooks.list()` | `GET /v1/webhooks` |
+| `webhooks.get(id)` | `GET /v1/webhooks/{id}`, with the last 50 deliveries |
+| `webhooks.update(id, { ..., status? })` | `PATCH /v1/webhooks/{id}`, `status` is `active` or `paused` |
+| `webhooks.delete(id)` | `DELETE /v1/webhooks/{id}` |
+| `webhooks.test(id)` | `POST /v1/webhooks/{id}/test`, sends a recent real event |
+| `webhooks.rotateSecret(id)` | `POST /v1/webhooks/{id}/rotate-secret`, the old secret stops working at once |
+
+A failed check throws `WebhookVerificationError`. Calls older than 5 minutes are refused, change that with
+`toleranceSeconds`. A call can arrive twice: use `event.id` to skip duplicates.
 
 ### Bundles
 
@@ -328,11 +417,12 @@ try {
 | `AuthenticationError` | 401 | `missing_api_key` |
 | `PermissionError` | 403 | `invalid_api_key` |
 | `InsufficientCreditsError` | 403 | `insufficient_credits` |
-| `NotFoundError` | 404 | `wallet_not_found`, `token_not_found` |
+| `NotFoundError` | 404 | `wallet_not_found`, `token_not_found`, `deployer_not_found`, `webhook_not_found` |
 | `RateLimitError` | 429 | `rate_limit_exceeded` |
 | `DemoLimitError` | 429 | `demo_limit_reached` (subclass of `RateLimitError`, not retried) |
 | `ServerError` | 5xx | `internal_error`, `service_unavailable` |
 | `ConnectionError` | – | network failure, timeout |
+| `WebhookVerificationError` | – | `verifyWebhookSignature()` refused a call |
 
 `BadRequestError` carries `.parameter` and `.allowed`, so validation failures are actionable. Every error
 carries `.requestId` and `.docs`.
@@ -340,16 +430,18 @@ carries `.requestId` and `.docs`.
 ### Retries and rate limits
 
 `429` and `5xx` responses plus network errors are retried automatically with exponential backoff and jitter.
-When the server sends `Retry-After`, that value wins over the SDK's own backoff.
+When the server sends `Retry-After`, that value wins over the SDK's own backoff. `webhooks.create()`, `delete()` and
+`test()` are repeated after `429` only, because after a timeout the first request may have worked.
 
 ```ts
 const client = new CabalSpy({ apiKey, maxRetries: 3, timeout: 15_000 });
 
 await client.wallets.lookup(addr);
 console.log(client.lastRateLimit); // { limit, remaining, reset }
+console.log(client.lastCreditsCharged); // credits this request cost
 ```
 
-Each authenticated request costs 10 credits. Rate limits are per second and per plan.
+Each authenticated request costs 10 credits, managing webhooks is free. Rate limits are per second and per plan.
 
 ## Pagination
 
@@ -380,8 +472,8 @@ Never hardcode the key. Read it from the environment or a secret manager.
 
 ## Raw access
 
-Every resource method has a `*Raw` variant returning the full envelope (`data`, `pagination`, `meta`,
-`rateLimit`, `status`). For endpoints not yet wrapped, call the client directly:
+Lists and most deployer methods have a `*Raw` variant returning the full envelope (`data`, `pagination`, `meta`,
+`rateLimit`, `creditsCharged`, `status`). For everything else, call the client directly:
 
 ```ts
 const env = await client.wallets.leaderboardRaw({ blockchain: 'bnb', period: '30d' });
@@ -402,11 +494,11 @@ A KOL is identified by influence, a smart money wallet by track record. KOL trad
 
 ### What is a token deployer?
 
-The wallet that created a token. CabalSpy rates deployers by their launch history: how many of their launchpad tokens migrated to a DEX, how fast, how high they went, and whether the dev sells into the first buyers. `client.tokens.deployer()` answers "who made this and can I trust them" in one call.
+The wallet that created a token. CabalSpy rates deployers by their launch history: how many of their launchpad tokens migrated to a DEX, how many rugged, how high they went, and whether the dev sells into the first buyers. `client.tokens.deployer()` answers "who made this and can I trust them" in one call.
 
 ### What does bundle detection do?
 
-On Solana, KOL wallets often buy through Jito bundles together with side wallets they control, which hides the true size of a position. The `bundle` endpoint and stream group those wallets, report a confidence score and expose the evidence — fee match, block index, adjacency to the KOL transaction.
+On Solana, KOL wallets often buy through Jito bundles together with side wallets they control, which hides the true size of a position. The `bundle` endpoint and stream group those wallets, report how sure the detection is (`low` to `verified`) and expose the evidence — fee match, block index, adjacency to the KOL transaction.
 
 ### Does it work in the browser?
 
@@ -422,7 +514,7 @@ Full API reference: [docs.cabalspy.xyz](https://docs.cabalspy.xyz)
 
 ## Related
 
-- [SDK overview](https://www.cabalspy.xyz/sdks/) on cabalspy.xyz · [KOL API](https://www.cabalspy.xyz/kol-api/) · [Smart Money API](https://www.cabalspy.xyz/smart-money-api/) · [use cases](https://www.cabalspy.xyz/use-cases/)
+- [SDK overview](https://www.cabalspy.xyz/sdks/) on cabalspy.xyz · [KOL API](https://www.cabalspy.xyz/kol-api/) · [Smart Money API](https://www.cabalspy.xyz/smart-money-api/) · [Deployer API](https://docs.cabalspy.xyz/deployer-profile) · [CabalSpy ID](https://docs.cabalspy.xyz/cabalspy-id/overview) · [use cases](https://www.cabalspy.xyz/use-cases/)
 - SDKs: [TypeScript](https://www.npmjs.com/package/cabalspy) · [Python](https://pypi.org/project/cabalspy/) · [Rust](https://crates.io/crates/cabalspy)
 - x402 clients (pay per request, no API key): [TypeScript](https://www.npmjs.com/package/cabalspy-x402) · [Python](https://pypi.org/project/cabalspy-x402/)
 - [MCP server](https://www.cabalspy.xyz/mcp/) — for Claude, Cursor and VS Code

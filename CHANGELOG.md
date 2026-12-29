@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.8.0 — 2026-12-29
+
+Everything the Deployer API offers, almost bonded tokens and webhooks.
+
+New
+- `client.deployers.history()`, `linked()`, `bestTokens()`, `stats()`: how a rating developed, wallets with the same funding source, the best tokens of top deployers, and launch statistics of a chain
+- `client.tokens.almostBonded()`: tokens close to completing their curve on solana, bnb and rh
+- `client.webhooks`: `create()`, `list()`, `get()`, `update()`, `delete()`, `test()`, `rotateSecret()`, and `verifyWebhookSignature()` to check incoming calls. `create()`, `delete()` and `test()` are repeated after a 429 only, never after a timeout or a server error
+- `deployers.feed()` takes `launchpad`, `min_kols`, `min_ath_usd`, `from` and `to`; `deployers.leaderboard()` takes `cursor`; `deployers.iterateLeaderboard()`
+- Streams: `deployer` takes `mints` and `min_value_usd`, `holder` takes `mode` and `mc_interval`, `signal` takes `min_token_age` and `max_token_age`
+- `client.patch()`, `client.delete()` and their `Raw` variants; `creditsCharged` on every envelope and `client.lastCreditsCharged`
+- Types for rugs, streaks, after-bond data, fee sharing, `pending`, `insider_count`, call prices after 30 seconds to 1 hour, and the stream events `dev_buy`, `dev_sell`, `signal`, `kol_bundle`, `holder_update` and `balance_update`
+
+Fixed
+- Subscriptions made with `subscribeChannel()` are sent again after a reconnect. Before, the connection came back without them. `unsubscribeChannel()` is new
+- The SDK refused values the API accepts: tier `rugger`, token statuses `unknown` and `no_curve`, stream events `dev_buy` and `dev_sell`
+- `MARKETCAP_CHAINS_REST` and `MARKETCAP_CHAINS` list all six chains, because the token endpoints return market cap on every chain. `UNREALIZED_PNL_CHAINS_REST` is new and lists solana
+- `BundleEntry.confidence` is a text (`low`, `medium`, `high`, `verified`)
+- Comments: `include_instant` defaults to true, rate limits count per second, every bond proven on chain counts
+
+`DeployerTier`, `DeployerTokenStatus` and `DeployerEvent` have new members. If you switch over them without a default case, TypeScript may ask you to handle the new ones.
+
 ## 0.7.1 — 2026-12-15
 
 - Fix: the reply to `listSubscriptions()` now arrives as `'ack'`, as documented. Before, the SDK dropped it.
