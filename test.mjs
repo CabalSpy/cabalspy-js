@@ -770,3 +770,28 @@ test('the holder and signal streams take their new options, also on elysium', as
   assert.deepEqual(sent.at(-1), { op: 'subscribe', ...signal });
   rt.close();
 });
+
+test('channel subscriptions come back after a reconnect, ended ones do not', async () => {
+  const sockets = [];
+  class FakeWS {
+    constructor() { this.readyState = 0; this.sent = []; sockets.push(this); setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 0); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() { this.readyState = 3; }
+  }
+  const rt = new CabalSpyRealtime('wss://x', 'k', { WebSocketImpl: FakeWS, pingInterval: 0, reconnectDelay: 1 });
+  await rt.connect();
+  rt.subscribe({ stream: 'tx', blockchain: 'solana', type: 'kol', token: '*' });
+  rt.subscribeChannel('tx.solana.smart.*');
+  rt.subscribeChannel('tx.bnb.kol.*');
+  rt.subscribeChannel('tx.base.kol.*');
+  rt.unsubscribeChannel('tx.bnb.kol.*');
+  rt.unsubscribe({ stream: 'tx', blockchain: 'base', type: 'kol', token: '*' });
+  sockets[0].readyState = 3;
+  sockets[0].onclose({ code: 1001 });
+  for (let i = 0; i < 100 && !sockets[1]?.sent.length; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(sockets[1].sent, [
+    { op: 'subscribe', stream: 'tx', blockchain: 'solana', type: 'kol', token: '*' },
+    { op: 'subscribe', channel: 'tx.solana.smart.*' },
+  ]);
+  rt.close();
+});

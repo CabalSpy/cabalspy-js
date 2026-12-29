@@ -14,6 +14,7 @@ New
 - Types for rugs, streaks, after-bond data, fee sharing, `pending`, `insider_count`, call prices after 30 seconds to 1 hour, and the stream events `dev_buy`, `dev_sell`, `signal`, `kol_bundle`, `holder_update` and `balance_update`
 
 Fixed
+- Subscriptions made with `subscribeChannel()` are sent again after a reconnect. Before, the connection came back without them. `unsubscribeChannel()` is new
 - The SDK refused values the API accepts: tier `rugger`, token statuses `unknown` and `no_curve`, stream events `dev_buy` and `dev_sell`
 - `MARKETCAP_CHAINS_REST` and `MARKETCAP_CHAINS` list all six chains, because the token endpoints return market cap on every chain. `UNREALIZED_PNL_CHAINS_REST` is new and lists solana
 - `BundleEntry.confidence` is a text (`low`, `medium`, `high`, `verified`)

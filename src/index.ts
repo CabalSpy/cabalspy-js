@@ -3195,6 +3195,7 @@ export class CabalSpyRealtime {
   private ws: MinimalWebSocket | null = null;
   private readonly opts: Required<Omit<RealtimeOptions, 'WebSocketImpl'>> & { WebSocketImpl?: unknown };
   private readonly subs = new Map<string, Subscription>();
+  private readonly channels = new Set<string>();
   private readonly handlers = new Map<string, Set<Handler<never>>>();
   private reconnectAttempt = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -3285,6 +3286,7 @@ export class CabalSpyRealtime {
         this.emit('open', undefined);
         // Restore subscriptions after a reconnect.
         for (const sub of this.subs.values()) this.send({ op: 'subscribe', ...sub });
+        for (const channel of this.channels) this.send({ op: 'subscribe', channel });
         if (!settled) {
           settled = true;
           resolve();
@@ -3411,7 +3413,15 @@ export class CabalSpyRealtime {
 
   /** Channel shorthand, for example 'tx.solana.kol.*' or 'bundle.solana.<MINT>'. */
   subscribeChannel(channel: string): this {
+    this.channels.add(channel);
     this.send({ op: 'subscribe', channel });
+    return this;
+  }
+
+  /** Ends a subscription made with `subscribeChannel()`. */
+  unsubscribeChannel(channel: string): this {
+    this.channels.delete(channel);
+    this.send({ op: 'unsubscribe', channel });
     return this;
   }
 
@@ -3421,6 +3431,12 @@ export class CabalSpyRealtime {
         ? ({ ...sub, blockchain: '*' } as Subscription)
         : sub;
     this.subs.delete(CabalSpyRealtime.key(normalized));
+    // The same subscription may have been made with subscribeChannel().
+    const n = normalized as unknown as Record<string, unknown>;
+    const head = [n.stream, n.blockchain ?? 'solana', n.type].filter(Boolean).join('.');
+    const target = n.token ?? n.wallet;
+    if (target && target !== '*') this.channels.delete(`${head}.${target}`);
+    else for (const c of [head, `${head}.*`]) this.channels.delete(c);
     this.send({ op: 'unsubscribe', ...normalized });
     return this;
   }
