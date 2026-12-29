@@ -1,7 +1,7 @@
 {
   "name": "cabalspy",
-  "version": "0.7.1",
-  "description": "KOL, smart money and token deployer tracking API for Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium. Realtime KOL trades, whale wallets, token deployers and launches, copy-trading signals, bundle detection, token holders and PnL over REST and WebSocket.",
+  "version": "0.8.0",
+  "description": "Official TypeScript SDK for the CabalSpy API: 6,000+ KOL, smart money and whale wallets on Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium, and 380,000+ token deployers on five of them. Trades, signals, calls, PnL, holders, bundles, almost bonded tokens and webhooks over REST and WebSocket.",
   "keywords": [
     "cabalspy",
     "kol",
@@ -23,10 +23,13 @@
     "pumpfun",
     "dex",
     "bundle-detection",
+    "token-deployer",
     "token-deployers",
     "deployer-tracker",
     "dev-wallet",
     "token-launches",
+    "almost-bonded",
+    "webhooks",
     "websocket",
     "realtime",
     "solana",
@@ -35,6 +38,7 @@
     "bsc",
     "ethereum",
     "robinhood-chain",
+    "elysium",
     "sdk",
     "typescript",
     "x402",
@@ -74,10 +78,7 @@
     "build": "tsup src/index.ts --format esm,cjs --dts --clean",
     "typecheck": "tsc --noEmit",
     "test": "node --test test.mjs",
-    "prepublishOnly": "npm run typecheck && npm run build",
-    "test:smoke": "node smoke-test.mjs",
-    "test:conformance": "node validate.mjs",
-    "test:mock": "node mock-all-chains.mjs --ws-wait=3"
+    "prepublishOnly": "npm run typecheck && npm run build"
   },
   "devDependencies": {
     "tsup": "^8.5.1",
@@ -85,14 +86,10 @@
     "ws": "^8.16.0"
   },
   "peerDependencies": {
-    "ws": "^8.0.0",
-    "@x402/fetch": "^2.0.0"
+    "ws": "^8.0.0"
   },
   "peerDependenciesMeta": {
     "ws": {
-      "optional": true
-    },
-    "@x402/fetch": {
       "optional": true
     }
   },
