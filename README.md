@@ -385,7 +385,7 @@ rt.subscribe({ stream: 'sniper', blockchain: 'solana', events: ['sniper_exit'], 
 - Periods: `1d`, `7d`, `30d`, `all`. PnL is proceeds minus invested of the tracked trades, `null` means not known
 - Stream: `{ stream: 'sniper', blockchain?, events?, wallets?, mints?, deployers?, confirmed_only?, min_value_usd?, max_entry_seconds?, min_win_rate? }`,
   events `snipe` (first buy), `sniper_buy` (buys again), `sniper_sell` (sells a part) and `sniper_exit` (sold everything), up to 500
-  entries per list, 1 credit per delivered event. Without filters Solana sends about 15 to 20 events per second, so use filters
+  entries per list, 1 credit per delivered event. Without filters Solana sends about 6 to 10 events per second, so use filters
 
 ### Webhooks
 

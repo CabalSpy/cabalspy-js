@@ -3042,6 +3042,8 @@ export interface SniperProfile {
   currency: Currency;
   wallet: string;
   period: SniperPeriod;
+  /** When this profile was calculated. For very active wallets up to a few hours old. */
+  generated_at: string;
   summary: SniperStatsBlock & {
     first_seen_at: string | null;
     open_positions: number;
@@ -4177,7 +4179,7 @@ export interface DeployerSubscription {
  * filters. Each delivered event costs 1 credit.
  *
  * Without filters you get every event of every sniper. On solana that is about
- * 15 to 20 events per second, so set at least one filter there.
+ * 6 to 10 events per second, so set at least one filter there.
  */
 export interface SniperSubscription {
   stream: 'sniper';
