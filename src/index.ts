@@ -334,7 +334,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.8.0';
+const SDK_VERSION = '0.9.0';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
@@ -405,6 +405,7 @@ export class CabalSpy {
   readonly bundle: BundleResource;
   readonly calls: CallsResource;
   readonly deployers: DeployersResource;
+  readonly snipers: SnipersResource;
   readonly webhooks: WebhooksResource;
 
   constructor(options: CabalSpyOptions = {}) {
@@ -451,6 +452,7 @@ export class CabalSpy {
     this.bundle = new BundleResource(this);
     this.calls = new CallsResource(this);
     this.deployers = new DeployersResource(this);
+    this.snipers = new SnipersResource(this);
     this.webhooks = new WebhooksResource(this);
   }
 
@@ -929,6 +931,16 @@ export class WalletsResource extends Resource {
     }
     return this.client.post('/wallets/batch', params);
   }
+
+  /**
+   * POST /v1/wallets/classify — is each of up to 100 wallets a sniper, KOL,
+   * smart money wallet or deployer? Chains: solana, bnb, base, eth, rh.
+   */
+  classify(params: ClassifyWalletsParams): Promise<ClassifyWalletsResponse> {
+    assertSniperChain(params.blockchain);
+    assertListSize(params.addresses, CLASSIFY_MAX_ADDRESSES, 'addresses');
+    return this.client.post<ClassifyWalletsResponse>('/wallets/classify', params);
+  }
 }
 
 // ── Tokens ────────────────────────────────────────────────────────────────
@@ -1038,6 +1050,49 @@ export class TokensResource extends Resource {
 
   almostBondedRaw(params: AlmostBondedParams): Promise<Envelope<AlmostBondedResponse>> {
     return this.client.getRaw<AlmostBondedResponse>('/tokens/almost-bonded', almostBondedQuery(params));
+  }
+
+  /**
+   * GET /v1/tokens/snipers — the snipers of one token with entry, holding and
+   * PnL, plus a summary of all of them. Chains: solana, bnb, base, eth, rh.
+   */
+  snipers(params: TokenSnipersParams): Promise<TokenSnipersResponse> {
+    return this.snipersRaw(params).then((env) => env.data);
+  }
+
+  /** Like snipers(), with pagination (next_cursor) and meta. */
+  snipersRaw(params: TokenSnipersParams): Promise<Envelope<TokenSnipersResponse>> {
+    return this.client.getRaw<TokenSnipersResponse>(
+      '/tokens/snipers',
+      sniperQuery(params, { status: SNIPER_STATUSES, class: SNIPER_CLASSES, sort: TOKEN_SNIPERS_SORTS, include: ['trades'] }),
+    );
+  }
+
+  /** GET /v1/tokens/first-buyers — the first 100 buyers of a token: dev, snipers, same-block groups and early buyers. */
+  firstBuyers(params: FirstBuyersParams): Promise<FirstBuyersResponse> {
+    return this.firstBuyersRaw(params).then((env) => env.data);
+  }
+
+  /** Like firstBuyers(), with pagination (next_cursor) and meta. */
+  firstBuyersRaw(params: FirstBuyersParams): Promise<Envelope<FirstBuyersResponse>> {
+    return this.client.getRaw<FirstBuyersResponse>(
+      '/tokens/first-buyers',
+      sniperQuery(params, { role: FIRST_BUYER_ROLES, status: SNIPER_STATUSES }),
+    );
+  }
+
+  /** GET /v1/tokens/snipers/chart — supply held and volume traded by the snipers of a token over time. */
+  sniperChart(params: SniperChartParams): Promise<SniperChartResponse> {
+    return this.client
+      .getRaw<SniperChartResponse>('/tokens/snipers/chart', sniperQuery(params, { interval: SNIPER_CHART_INTERVALS }))
+      .then((env) => env.data);
+  }
+
+  /** POST /v1/tokens/snipers/batch — the sniper summary of up to 50 tokens in one request. */
+  snipersBatch(params: TokenSnipersBatchParams): Promise<TokenSnipersBatchResponse> {
+    assertSniperChain(params.blockchain);
+    assertListSize(params.mints, SNIPERS_BATCH_MAX_MINTS, 'mints');
+    return this.client.post<TokenSnipersBatchResponse>('/tokens/snipers/batch', params);
   }
 
   /** POST /v1/tokens/batch — up to 100 mints in a single request. */
@@ -2654,6 +2709,16 @@ export class DeployersResource extends Resource {
     return this.client.getRaw<DeployerStatsResponse>('/deployers/stats', { ...params });
   }
 
+  /** GET /v1/deployers/snipers — wallets that snipe the launches of this dev again and again. */
+  snipers(params: DeployerSnipersParams): Promise<DeployerSnipersResponse> {
+    return this.snipersRaw(params).then((env) => env.data);
+  }
+
+  /** Like snipers(), with pagination (next_cursor) and meta. */
+  snipersRaw(params: DeployerSnipersParams): Promise<Envelope<DeployerSnipersResponse>> {
+    return this.client.getRaw<DeployerSnipersResponse>('/deployers/snipers', sniperQuery(params));
+  }
+
   /** GET /v1/deployers/feed — recent launches and migrations with the deployer card. */
   feed(params: DeployerFeedParams): Promise<DeployerFeedResponse> {
     return this.feedRaw(params).then((env) => env.data);
@@ -2717,11 +2782,908 @@ function almostBondedQuery(params: AlmostBondedParams): Query {
   return q;
 }
 
+// ── Snipers ───────────────────────────────────────────────────────────────
+
+/** Chains with sniper data. */
+export const SNIPER_CHAINS = ['solana', 'bnb', 'base', 'eth', 'rh'] as const;
+export type SniperChain = (typeof SNIPER_CHAINS)[number];
+
+export const SNIPER_PERIODS = ['1d', '7d', '30d', 'all'] as const;
+export type SniperPeriod = (typeof SNIPER_PERIODS)[number];
+
+/** block_0: in the same block as the first trade of the token. */
+export const SNIPER_CLASSES = ['block_0', 'under_1s', 'under_3s'] as const;
+export type SniperClass = (typeof SNIPER_CLASSES)[number];
+
+/** unknown: tokens moved in or out of the wallet without a trade. */
+export const SNIPER_STATUSES = ['holding', 'bought_more', 'sold_partial', 'sold_all', 'unknown'] as const;
+export type SniperStatus = (typeof SNIPER_STATUSES)[number];
+
+/** snipe: first buy. sniper_buy: buys again. sniper_sell: sells a part. sniper_exit: sold everything. */
+export const SNIPER_EVENTS = ['snipe', 'sniper_buy', 'sniper_sell', 'sniper_exit'] as const;
+export type SniperEventName = (typeof SNIPER_EVENTS)[number];
+
+/** buy is snipe and sniper_buy, sell is sniper_sell and sniper_exit. */
+export const SNIPER_ACTIVITY_TYPES = ['buy', 'sell', ...SNIPER_EVENTS] as const;
+export type SniperActivityType = (typeof SNIPER_ACTIVITY_TYPES)[number];
+
+export const SNIPER_LEADERBOARD_SORTS = ['realized_pnl', 'net_pnl', 'roi', 'win_rate', 'snipes', 'volume'] as const;
+export type SniperLeaderboardSort = (typeof SNIPER_LEADERBOARD_SORTS)[number];
+
+export const SNIPES_SORTS = ['time', 'pnl', 'roi', 'hold'] as const;
+export type SnipesSort = (typeof SNIPES_SORTS)[number];
+
+export const TOKEN_SNIPERS_SORTS = ['rank', 'pnl', 'roi', 'hold'] as const;
+export type TokenSnipersSort = (typeof TOKEN_SNIPERS_SORTS)[number];
+
+export const FIRST_BUYER_ROLES = ['deployer', 'sniper', 'same_block_group', 'early_buyer'] as const;
+export type FirstBuyerRole = (typeof FIRST_BUYER_ROLES)[number];
+
+export const SNIPER_CHART_INTERVALS = ['1s', '5s', '15s', '30s', '1m', '5m', '15m', '1h', '4h', '1d'] as const;
+export type SniperChartInterval = (typeof SNIPER_CHART_INTERVALS)[number];
+
+/** Maximum tokens in one tokens.snipersBatch() call. */
+export const SNIPERS_BATCH_MAX_MINTS = 50;
+/** Maximum wallets in one wallets.classify() call. */
+export const CLASSIFY_MAX_ADDRESSES = 100;
+/** Maximum entries of wallets, mints and deployers in one sniper stream subscription. */
+export const SNIPER_STREAM_MAX_LIST = 500;
+
+/** Where the wallet got its first money from. Only `status` is set while the check is pending. */
+export interface SniperWalletInfo {
+  status: 'pending' | 'ready' | 'not_found';
+  funded_by?: string | null;
+  funded_by_name?: string | null;
+  /** exchange, service, unlabeled_hub, private or unknown. */
+  funded_by_type?: string | null;
+  funded_by_deployer?: boolean | null;
+  funded_at?: string | null;
+  funded_amount?: number | null;
+  funded_currency?: string | null;
+  wallet_age_days?: number | null;
+  /** Trading platform the wallet uses, for example axiom. */
+  platform?: string | null;
+  platform_source?: string | null;
+  checked_at?: string | null;
+}
+
+/** The first buy. */
+export interface SnipeEntry {
+  class: SniperClass | null;
+  seconds_after_launch: number | null;
+  blocks_after_launch: number | null;
+  time_source: string | null;
+  /** 1 is the first buyer of the token. */
+  buyer_rank: number | null;
+  block: number | null;
+  signature: string | null;
+  timestamp: string | null;
+  amount: number | null;
+  /** In the currency of the chain. */
+  invested: number | null;
+  invested_usd: number | null;
+  price_usd: number | null;
+  market_cap_usd: number | null;
+  supply_pct: number | null;
+}
+
+export interface SnipeTotals {
+  buys: number;
+  sells: number;
+  amount_bought: number | null;
+  amount_sold: number | null;
+  sold_pct: number | null;
+  invested: number | null;
+  invested_usd: number | null;
+  proceeds: number | null;
+  proceeds_usd: number | null;
+  avg_buy_price_usd: number | null;
+  avg_sell_price_usd: number | null;
+  net_flow_usd: number | null;
+}
+
+export interface SnipeHolding {
+  status: SniperStatus;
+  /** Null when the balance is not known. */
+  balance: number | null;
+  balance_source: string | null;
+  held_by: string | null;
+  supply_pct: number | null;
+  value_usd: number | null;
+  price_at: string | null;
+}
+
+/** Proceeds minus invested of the tracked trades. */
+export interface SnipePnl {
+  realized: number | null;
+  realized_usd: number | null;
+  unrealized_usd: number | null;
+  total_usd: number | null;
+  fees_usd: number | null;
+  /** realized_usd minus fees_usd. */
+  net_usd: number | null;
+  roi_pct: number | null;
+}
+
+export interface SnipeTiming {
+  first_buy_at: string | null;
+  last_buy_at: string | null;
+  first_sell_at: string | null;
+  last_sell_at: string | null;
+  first_sell_after_seconds: number | null;
+  /** From the first buy to the last sell, null until everything is sold. */
+  hold_seconds: number | null;
+  /** Null once everything is sold. */
+  holding_since_seconds: number | null;
+}
+
+/** One wallet in one token, from the first buy until now. */
+export interface SnipePosition {
+  entry: SnipeEntry;
+  totals: SnipeTotals;
+  holding: SnipeHolding;
+  pnl: SnipePnl;
+  timing: SnipeTiming;
+  /** verified, calculated, corrected or tokens_moved. */
+  data_quality: string;
+}
+
+export interface SniperTrade {
+  type: 'buy' | 'sell';
+  signature: string | null;
+  block: number | null;
+  timestamp: string;
+  amount: number | null;
+  /** In the currency of the chain. */
+  value: number | null;
+  value_usd: number | null;
+  price_usd: number | null;
+  fees_usd: number | null;
+  seconds_after_launch: number | null;
+  /** On sells. */
+  realized_usd?: number | null;
+}
+
+export interface SnipedToken {
+  mint: string;
+  token_name: string | null;
+  token_symbol: string | null;
+  image_url: string | null;
+  /** Can be null, mostly on bnb and eth. */
+  launchpad: string | null;
+  launched_at: string | null;
+  migrated: boolean | null;
+  rugged: boolean | null;
+  total_supply: number | null;
+  market_cap_usd: number | null;
+  ath_market_cap_usd: number | null;
+}
+
+/** The short token block of activity and stream events. */
+export interface SniperTokenRef {
+  mint: string;
+  token_symbol: string | null;
+  launchpad: string | null;
+}
+
+/** The dev of a sniped token. */
+export interface SnipedDeployer {
+  wallet: string | null;
+  tier: DeployerTier | null;
+  launches: number | null;
+}
+
+export interface SnipeResult {
+  mint: string;
+  token_symbol: string | null;
+  realized_usd: number | null;
+  roi_pct: number | null;
+}
+
+export interface SnipeHold {
+  mint: string;
+  token_symbol: string | null;
+  hold_seconds: number | null;
+  realized_usd: number | null;
+}
+
+/** Numbers of one sniper wallet within the period. */
+export interface SniperStatsBlock {
+  /** At least 10 snipes at 10 different devs in 30 days. */
+  confirmed_sniper: boolean;
+  snipes: number;
+  distinct_deployers: number;
+  trades: number;
+  invested_usd: number | null;
+  proceeds_usd: number | null;
+  volume_usd: number | null;
+  realized_pnl_usd: number | null;
+  /** Realized PnL minus fees. */
+  net_pnl_usd: number | null;
+  unsold_value_usd: number | null;
+  roi_pct: number | null;
+  win_rate_pct: number | null;
+  win_rate_incl_unsold_pct: number | null;
+  avg_buy_usd: number | null;
+  median_hold_seconds: number | null;
+  median_entry_seconds: number | null;
+  block_0_pct: number | null;
+  top_snipes: SnipeResult[];
+  /** sniper, kol, smart_money, deployer. */
+  labels: string[];
+  funded_by_name: string | null;
+  platform: string | null;
+  last_active_at: string | null;
+}
+
+export interface SniperLeaderboardEntry extends SniperStatsBlock {
+  rank: number;
+  wallet: string;
+}
+
+export interface SniperCoverage {
+  /** Data starts here. Longer periods only hold data since then. */
+  tracking_since: string | null;
+}
+
+export interface SniperLeaderboardResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  period: SniperPeriod;
+  sort: SniperLeaderboardSort;
+  /** The ranking is recalculated every few minutes. */
+  generated_at: string | null;
+  coverage: SniperCoverage;
+  leaderboard: SniperLeaderboardEntry[];
+}
+
+export interface SniperProfile {
+  blockchain: SniperChain;
+  currency: Currency;
+  wallet: string;
+  period: SniperPeriod;
+  summary: SniperStatsBlock & {
+    first_seen_at: string | null;
+    open_positions: number;
+    tracked_since: string | null;
+  };
+  speed: {
+    median_entry_seconds: number | null;
+    block_0_pct: number | null;
+    under_1s_pct: number | null;
+    under_3s_pct: number | null;
+    median_buyer_rank: number | null;
+  };
+  holding: {
+    median_hold_seconds: number | null;
+    avg_hold_seconds: number | null;
+    median_first_sell_seconds: number | null;
+    sold_under_1m_pct: number | null;
+    sold_under_5m_pct: number | null;
+  };
+  size: { avg_buy_usd: number | null; median_buy_usd: number | null; max_buy_usd: number | null; fees_usd: number | null };
+  /** Number of snipes per group. */
+  distribution: {
+    by_roi: Record<'under_minus_50' | 'minus_50_0' | '0_50' | '50_200' | '200_500' | 'over_500', number>;
+    by_market_cap_usd: Record<'under_5k' | '5k_10k' | '10k_50k' | 'over_50k', number>;
+  };
+  performance: {
+    best_day: { date: string; realized_pnl_usd: number | null } | null;
+    worst_day: { date: string; realized_pnl_usd: number | null } | null;
+    win_streak: number;
+    loss_streak: number;
+    max_drawdown_usd: number | null;
+  };
+  highlights: {
+    biggest_winner: SnipeResult | null;
+    biggest_loser: SnipeResult | null;
+    fastest_flip: SnipeHold | null;
+    longest_hold: SnipeHold | null;
+  };
+  behaviour: {
+    launchpads: Array<{ launchpad: string | null; snipes: number; realized_usd: number | null }>;
+    active_hours_utc: number[];
+    top_deployers: Array<{ wallet: string | null; tier: DeployerTier | null; snipes: number; realized_usd: number | null }>;
+    deployer_tier_split: { elite: number; good: number; other: number };
+  };
+  identity: {
+    is_kol: boolean;
+    kol_name: string | null;
+    is_smart_money: boolean;
+    is_deployer: boolean;
+    tokens_created: number;
+    native_balance: number | null;
+    native_balance_at: string | null;
+  };
+  wallet_info: SniperWalletInfo | null;
+}
+
+export interface Snipe extends SnipePosition {
+  token: SnipedToken;
+  deployer: SnipedDeployer & { sniped_launches_of_this_dev: number };
+  /** With include: 'trades'. */
+  trades?: SniperTrade[];
+}
+
+export interface SnipesResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  wallet: string;
+  snipes: Snipe[];
+}
+
+export interface SniperActivityEvent extends SniperTrade {
+  event: SniperEventName;
+  wallet: string;
+  token: SniperTokenRef;
+  market_cap_usd: number | null;
+  dex: string | null;
+  /** On sells: share of the bought amount that is sold in total, in percent. */
+  sold_pct?: number | null;
+  /** On sells. */
+  hold_seconds?: number | null;
+}
+
+export interface SniperActivityResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  events: SniperActivityEvent[];
+}
+
+export interface SniperCalendarDay {
+  /** UTC day, YYYY-MM-DD. Days without a trade are left out. */
+  date: string;
+  snipes: number;
+  buys: number;
+  sells: number;
+  volume_usd: number | null;
+  invested_usd: number | null;
+  proceeds_usd: number | null;
+  realized_pnl_usd: number | null;
+  wins: number;
+  losses: number;
+  cumulative_pnl_usd: number | null;
+}
+
+export interface SniperCalendarResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  wallet: string;
+  days: SniperCalendarDay[];
+}
+
+export interface LinkedSniper {
+  wallet: string;
+  link_reasons: Array<'same_private_funder' | 'buys_together'>;
+  shared_tokens: number;
+  same_block_tokens: number;
+  similarity_pct: number | null;
+  same_private_funder: boolean;
+  funded_by: string | null;
+  funded_by_type: string | null;
+  funder_wallets: number | null;
+  funder_high_activity: boolean | null;
+  last_together_at: string | null;
+}
+
+export interface LinkedSnipersResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  wallet: string;
+  linked_snipers: LinkedSniper[];
+}
+
+export interface SniperStatsResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  period: SniperPeriod;
+  generated_at: string | null;
+  coverage: SniperCoverage;
+  launches: number;
+  sniped_launches: number;
+  sniped_pct: number | null;
+  snipes: number;
+  active_snipers: number;
+  invested_usd: number | null;
+  realized_pnl_usd: number | null;
+  win_rate_pct: number | null;
+  median_hold_seconds: number | null;
+  by_launchpad: Array<{ launchpad: string | null; launches: number; sniped_pct: number | null; realized_pnl_usd: number | null }>;
+  /** tier is null for launches of devs without a known tier. */
+  by_deployer_tier: Array<{ tier: DeployerTier | null; launches: number; sniped_pct: number | null; realized_pnl_usd: number | null }>;
+}
+
+/** All snipers of one token added up. */
+export interface TokenSniperSummary {
+  snipers_total: number;
+  confirmed_snipers: number;
+  block_0: number;
+  under_1s: number;
+  under_3s: number;
+  still_holding: number;
+  bought_more: number;
+  sold_partial: number;
+  sold_all: number;
+  /** Supply bought with the first buys. */
+  initial_supply_pct: number | null;
+  held_supply_pct: number | null;
+  peak_supply_pct: number | null;
+  peak_at: string | null;
+  invested_usd: number | null;
+  proceeds_usd: number | null;
+  realized_pnl_usd: number | null;
+  median_entry_seconds: number | null;
+  same_block_buyers: number;
+  funded_by_deployer: number;
+  kols: number;
+}
+
+export interface TokenSniper extends SnipePosition {
+  wallet: string;
+  role: 'sniper';
+  confirmed_sniper: boolean;
+  win_rate_pct: number | null;
+  labels: string[];
+  wallet_info: SniperWalletInfo | null;
+  /** With include: 'trades'. */
+  trades?: SniperTrade[];
+}
+
+export interface TokenSnipersResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  token: SnipedToken;
+  deployer: SnipedDeployer;
+  summary: TokenSniperSummary;
+  snipers: TokenSniper[];
+}
+
+export interface FirstBuyer extends SnipePosition {
+  rank: number;
+  wallet: string;
+  role: FirstBuyerRole;
+  labels: string[];
+  win_rate_pct: number | null;
+}
+
+export interface FirstBuyersResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  token: SnipedToken;
+  summary: {
+    total: number;
+    holding: number;
+    bought_more: number;
+    sold_partial: number;
+    sold_all: number;
+    held_supply_pct: number | null;
+  };
+  buyers: FirstBuyer[];
+}
+
+export interface SniperChartPoint {
+  /** Start of the interval. */
+  time: string;
+  held_supply_pct: number | null;
+  holders: number;
+  buy_volume_usd: number | null;
+  sell_volume_usd: number | null;
+  buyers: number;
+  sellers: number;
+}
+
+export interface SniperChartResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  /** The token address. */
+  token: string;
+  interval: SniperChartInterval;
+  points: SniperChartPoint[];
+}
+
+export interface TokenSnipersBatchResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  /** In the order you sent. found is false for tokens not tracked since their launch. */
+  tokens: Array<
+    | { mint: string; found: true; summary: TokenSniperSummary }
+    | { mint: string; found: false; summary: null }
+  >;
+}
+
+export interface DeployerSniper {
+  wallet: string;
+  sniped_launches: number;
+  /** Tracked launches of this dev. */
+  launches_total: number;
+  share_pct: number | null;
+  median_entry_seconds: number | null;
+  median_hold_seconds: number | null;
+  realized_pnl_usd: number | null;
+  only_this_dev: boolean;
+  funded_by_deployer: boolean | null;
+}
+
+export interface DeployerSnipersResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  deployer: { wallet: string; tier: DeployerTier | null; launches_total: number };
+  snipers: DeployerSniper[];
+}
+
+export interface WalletClassification {
+  wallet: string;
+  /** false: never seen as a sniper on this chain. */
+  observed: boolean;
+  is_sniper: boolean;
+  /** At least 10 snipes at 10 different devs in 30 days. */
+  confirmed_sniper: boolean;
+  snipes_30d: number;
+  distinct_deployers_30d: number;
+  win_rate_pct: number | null;
+  realized_pnl_usd: number | null;
+  median_hold_seconds: number | null;
+  is_kol: boolean;
+  is_smart_money: boolean;
+  is_deployer: boolean;
+  deployer_tier: DeployerTier | null;
+  wallet_info: SniperWalletInfo | null;
+}
+
+export interface ClassifyWalletsResponse {
+  blockchain: SniperChain;
+  currency: Currency;
+  wallets: WalletClassification[];
+}
+
+interface SniperEventBase {
+  blockchain: SniperChain;
+  timestamp: string;
+  wallet: string;
+  token: SniperTokenRef;
+}
+
+/** `data` of a snipe event: the first buy. */
+export interface SnipeEventData extends SniperEventBase {
+  deployer: SnipedDeployer & { sniped_launches_of_this_dev: number };
+  entry: SnipeEntry;
+  sniper: {
+    confirmed_sniper: boolean;
+    snipes_30d: number;
+    win_rate_pct: number | null;
+    median_hold_seconds: number | null;
+  };
+  wallet_info: SniperWalletInfo | null;
+}
+
+/** `data` of a sniper_buy event: the wallet buys again. */
+export interface SniperBuyEventData extends SniperEventBase {
+  trade: SniperTrade;
+  totals: SnipeTotals;
+  holding: SnipeHolding;
+}
+
+/** `data` of a sniper_sell event: the wallet sells a part. */
+export interface SniperSellEventData extends SniperEventBase {
+  trade: SniperTrade;
+  sold_pct: number | null;
+  proceeds_usd: number | null;
+  realized_usd: number | null;
+  hold_seconds: number | null;
+  holding: SnipeHolding;
+  previous_supply_pct: number | null;
+  /** Supply all snipers of this token still hold together. */
+  total_sniper_supply_pct: number | null;
+}
+
+/** `data` of a sniper_exit event: everything is sold. */
+export interface SniperExitEventData extends SniperEventBase {
+  exit_type: 'sold_all';
+  trade: SniperTrade;
+  totals: SnipeTotals;
+  pnl: SnipePnl;
+  timing: SnipeTiming;
+}
+
+export interface SniperEventDataByName {
+  snipe: SnipeEventData;
+  sniper_buy: SniperBuyEventData;
+  sniper_sell: SniperSellEventData;
+  sniper_exit: SniperExitEventData;
+}
+
+/** A message of the sniper stream: rt.on('sniper_exit', (msg: SniperStreamEvent<'sniper_exit'>) => ...) */
+export type SniperStreamEvent<E extends SniperEventName = SniperEventName> = {
+  [K in E]: GatewayEnvelope<SniperEventDataByName[K]> & { event: K };
+}[E];
+
+export interface SniperAddressParams {
+  blockchain: SniperChain;
+  /** The sniper wallet. */
+  address: string;
+}
+
+export interface SniperLeaderboardParams {
+  blockchain: SniperChain;
+  /** Default: 30d */
+  period?: SniperPeriod;
+  /** Default: realized_pnl */
+  sort?: SniperLeaderboardSort;
+  min_snipes?: number;
+  /** In percent, 0–100. */
+  min_win_rate?: number;
+  min_pnl_usd?: number;
+  min_volume_usd?: number;
+  max_median_hold_seconds?: number;
+  /** Only snipes on this launchpad, for example 'pumpfun'. */
+  launchpad?: string;
+  /** true leaves out tracked KOL wallets. */
+  exclude_kol?: boolean;
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SniperProfileParams extends SniperAddressParams {
+  /** Default: 30d */
+  period?: SniperPeriod;
+}
+
+export interface SnipesParams extends SniperAddressParams {
+  /** Default: all */
+  period?: SniperPeriod;
+  status?: SniperStatus;
+  class?: SniperClass;
+  launchpad?: string;
+  /** Only tokens of this dev. */
+  deployer?: string;
+  min_invested_usd?: number;
+  /** Default: time (newest first) */
+  sort?: SnipesSort;
+  /** 'trades' adds every trade of the wallet in the token. */
+  include?: 'trades';
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SniperActivityParams {
+  blockchain: SniperChain;
+  /** Only this sniper wallet. */
+  address?: string;
+  /** Only this token. */
+  mint?: string;
+  /** Only tokens of this dev. */
+  deployer?: string;
+  /** Omit for every type. */
+  type?: SniperActivityType;
+  min_value_usd?: number;
+  /** ISO 8601 date or time (UTC), or Unix milliseconds. */
+  since?: string | number;
+  until?: string | number;
+  confirmed_only?: boolean;
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SniperCalendarParams extends SniperAddressParams {
+  /** YYYY-MM-DD, UTC. Default: 30 days before `to` */
+  from?: string;
+  /** YYYY-MM-DD, UTC. Default: today */
+  to?: string;
+}
+
+export interface LinkedSnipersParams extends SniperAddressParams {
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SniperStatsParams {
+  blockchain: SniperChain;
+  /** Default: 1d */
+  period?: SniperPeriod;
+}
+
+export interface TokenSnipersParams {
+  blockchain: SniperChain;
+  mint: string;
+  status?: SniperStatus;
+  class?: SniperClass;
+  /** Default: rank (order of the first buys) */
+  sort?: TokenSnipersSort;
+  confirmed_only?: boolean;
+  /** 'trades' adds every trade of each wallet in the token. */
+  include?: 'trades';
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface FirstBuyersParams {
+  blockchain: SniperChain;
+  mint: string;
+  role?: FirstBuyerRole;
+  status?: SniperStatus;
+  /** 1–100. Default: 100 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface SniperChartParams {
+  blockchain: SniperChain;
+  mint: string;
+  /** Default: 15s. At most 1,000 points are returned, the newest ones. */
+  interval?: SniperChartInterval;
+}
+
+export interface TokenSnipersBatchParams {
+  blockchain: SniperChain;
+  /** 1–50 token addresses. */
+  mints: string[];
+}
+
+export interface DeployerSnipersParams extends DeployerAddressParams {
+  /** 1–100. Default: 50 */
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ClassifyWalletsParams {
+  blockchain: SniperChain;
+  /** 1–100 wallet addresses. */
+  addresses: string[];
+}
+
+/** Checks the chain and the given choices before a request goes out. */
+function sniperQuery(params: { blockchain: SniperChain }, choices: Record<string, readonly string[]> = {}): Query {
+  assertSniperChain(params.blockchain);
+  const q: Query = { ...(params as unknown as Record<string, QueryValue>) };
+  for (const [name, allowed] of Object.entries(choices)) assertOne(q[name] as string | undefined, allowed, name);
+  return q;
+}
+
+function assertSniperChain(chain: string): void {
+  if (!(SNIPER_CHAINS as readonly string[]).includes(chain)) {
+    throw new BadRequestError(`Snipers are available on ${SNIPER_CHAINS.join(', ')} only, not '${chain}'`, {
+      code: 'invalid_parameter',
+      parameter: 'blockchain',
+      allowed: [...SNIPER_CHAINS],
+    });
+  }
+}
+
+function assertListSize(list: readonly string[] | undefined, max: number, parameter: string): void {
+  if (!list?.length) {
+    throw new BadRequestError(`${parameter} must not be empty`, { code: 'missing_parameter', parameter });
+  }
+  if (list.length > max) {
+    throw new BadRequestError(`At most ${max} ${parameter} per request, received ${list.length}`, {
+      code: 'invalid_parameter',
+      parameter,
+    });
+  }
+}
+
+/**
+ * Snipers: wallets whose first buy of a token lands within 3 seconds of its
+ * first trade (eth: in the launch block) for at least $1. Every later trade of
+ * the wallet in that token is tracked too. Chains: solana, bnb, base, eth, rh.
+ *
+ * Tracking started on 2026-12-29, so longer periods only hold data since then
+ * (see coverage.tracking_since). PnL is proceeds minus invested of the tracked
+ * trades. null means not known.
+ *
+ * Per token: client.tokens.snipers(), firstBuyers(), sniperChart() and
+ * snipersBatch(). Per dev: client.deployers.snipers(). Any wallet:
+ * client.wallets.classify(). For events as they happen, subscribe to
+ * { stream: 'sniper' } on the realtime client, or use client.webhooks.
+ */
+export class SnipersResource extends Resource {
+  /** GET /v1/snipers/leaderboard — the best snipers of a chain. Recalculated every few minutes, see generated_at. */
+  leaderboard(params: SniperLeaderboardParams): Promise<SniperLeaderboardResponse> {
+    return this.leaderboardRaw(params).then((env) => env.data);
+  }
+
+  /** Like leaderboard(), with pagination (next_cursor) and meta. */
+  leaderboardRaw(params: SniperLeaderboardParams): Promise<Envelope<SniperLeaderboardResponse>> {
+    return this.client.getRaw<SniperLeaderboardResponse>(
+      '/snipers/leaderboard',
+      sniperQuery(params, { period: SNIPER_PERIODS, sort: SNIPER_LEADERBOARD_SORTS }),
+    );
+  }
+
+  /** Walks every page: for await (const s of client.snipers.iterateLeaderboard({ ... })) */
+  iterateLeaderboard(params: SniperLeaderboardParams, maxPages = 100): AsyncGenerator<SniperLeaderboardEntry, void, void> {
+    assertSniperChain(params.blockchain);
+    return iterateItems((cursor) => this.leaderboardRaw({ ...params, cursor }), (d) => d.leaderboard, params.cursor, maxPages);
+  }
+
+  /** GET /v1/snipers/profile — speed, holding time, size, results and origin of one sniper wallet. */
+  profile(params: SniperProfileParams): Promise<SniperProfile> {
+    return this.profileRaw(params).then((env) => env.data);
+  }
+
+  profileRaw(params: SniperProfileParams): Promise<Envelope<SniperProfile>> {
+    return this.client.getRaw<SniperProfile>('/snipers/profile', sniperQuery(params, { period: SNIPER_PERIODS }));
+  }
+
+  /** GET /v1/snipers/snipes — every token the wallet sniped, with entry, totals, holding and PnL. */
+  snipes(params: SnipesParams): Promise<SnipesResponse> {
+    return this.snipesRaw(params).then((env) => env.data);
+  }
+
+  /** Like snipes(), with pagination (next_cursor) and meta. */
+  snipesRaw(params: SnipesParams): Promise<Envelope<SnipesResponse>> {
+    return this.client.getRaw<SnipesResponse>(
+      '/snipers/snipes',
+      sniperQuery(params, {
+        period: SNIPER_PERIODS, status: SNIPER_STATUSES, class: SNIPER_CLASSES, sort: SNIPES_SORTS, include: ['trades'],
+      }),
+    );
+  }
+
+  /** Walks every page: for await (const s of client.snipers.iterateSnipes({ ... })) */
+  iterateSnipes(params: SnipesParams, maxPages = 100): AsyncGenerator<Snipe, void, void> {
+    assertSniperChain(params.blockchain);
+    return iterateItems((cursor) => this.snipesRaw({ ...params, cursor }), (d) => d.snipes, params.cursor, maxPages);
+  }
+
+  /** GET /v1/snipers/activity — buys and sells of all snipers, one wallet, one token or one dev, newest first. */
+  activity(params: SniperActivityParams): Promise<SniperActivityResponse> {
+    return this.activityRaw(params).then((env) => env.data);
+  }
+
+  /** Like activity(), with pagination (next_cursor) and meta. */
+  activityRaw(params: SniperActivityParams): Promise<Envelope<SniperActivityResponse>> {
+    return this.client.getRaw<SniperActivityResponse>('/snipers/activity', sniperQuery(params, { type: SNIPER_ACTIVITY_TYPES }));
+  }
+
+  /** Walks every page: for await (const e of client.snipers.iterateActivity({ ... })) */
+  iterateActivity(params: SniperActivityParams, maxPages = 100): AsyncGenerator<SniperActivityEvent, void, void> {
+    assertSniperChain(params.blockchain);
+    return iterateItems((cursor) => this.activityRaw({ ...params, cursor }), (d) => d.events, params.cursor, maxPages);
+  }
+
+  /** GET /v1/snipers/calendar — results of one wallet day by day (UTC). */
+  calendar(params: SniperCalendarParams): Promise<SniperCalendarResponse> {
+    return this.calendarRaw(params).then((env) => env.data);
+  }
+
+  calendarRaw(params: SniperCalendarParams): Promise<Envelope<SniperCalendarResponse>> {
+    return this.client.getRaw<SniperCalendarResponse>('/snipers/calendar', sniperQuery(params));
+  }
+
+  /** GET /v1/snipers/linked — snipers with the same private funding source, or that buy the same tokens together. */
+  linked(params: LinkedSnipersParams): Promise<LinkedSnipersResponse> {
+    return this.linkedRaw(params).then((env) => env.data);
+  }
+
+  /** Like linked(), with pagination (next_cursor) and meta. */
+  linkedRaw(params: LinkedSnipersParams): Promise<Envelope<LinkedSnipersResponse>> {
+    return this.client.getRaw<LinkedSnipersResponse>('/snipers/linked', sniperQuery(params));
+  }
+
+  /** GET /v1/snipers/stats — how many launches of a chain get sniped and how the snipers do. */
+  stats(params: SniperStatsParams): Promise<SniperStatsResponse> {
+    return this.statsRaw(params).then((env) => env.data);
+  }
+
+  statsRaw(params: SniperStatsParams): Promise<Envelope<SniperStatsResponse>> {
+    return this.client.getRaw<SniperStatsResponse>('/snipers/stats', sniperQuery(params, { period: SNIPER_PERIODS }));
+  }
+}
+
 // ── Webhooks ──────────────────────────────────────────────────────────────
 
-/** Events a webhook can send. almost_bonded: solana, bnb and rh. */
+/** Events a deployer webhook can send. almost_bonded: solana, bnb and rh. Sniper webhooks send SNIPER_EVENTS. */
 export const WEBHOOK_EVENTS = ['launch', 'migration', 'rug', 'almost_bonded'] as const;
 export type WebhookEventType = (typeof WEBHOOK_EVENTS)[number];
+
+/** deployer: launches, bonds and rugs. sniper: every trade of one sniper wallet. Cannot be changed later. */
+export const WEBHOOK_TYPES = ['deployer', 'sniper'] as const;
+export type WebhookType = (typeof WEBHOOK_TYPES)[number];
 
 /** Webhooks one account can have. */
 export const WEBHOOK_MAX_PER_ACCOUNT = 10;
@@ -2731,7 +3693,10 @@ export const WEBHOOK_MAX_DEPLOYERS = 500;
 /** active and paused can be set. disabled is set by CabalSpy when your address keeps failing. */
 export type WebhookStatus = 'active' | 'paused' | 'disabled';
 
+/** A deployer webhook. For the trades of one sniper wallet see SniperWebhookCreateParams. */
 export interface WebhookCreateParams {
+  /** Default: 'deployer' */
+  type?: 'deployer';
   /** Your address: https on the standard port, with a public domain name. */
   url: string;
   /** Default: ['migration'] */
@@ -2746,20 +3711,35 @@ export interface WebhookCreateParams {
   label?: string;
 }
 
-export interface WebhookUpdateParams extends Partial<WebhookCreateParams> {
+/** A sniper webhook follows exactly one wallet. For many or all snipers use the sniper stream. */
+export interface SniperWebhookCreateParams {
+  type: 'sniper';
+  /** Your address: https on the standard port, with a public domain name. */
+  url: string;
+  /** The sniper wallet to follow. */
+  address: string;
+  /** Default: all four */
+  events?: 'all' | SniperEventName[];
+  /** Default: ['solana'] for a Solana address, ['bnb', 'base', 'eth', 'rh'] for a 0x address. */
+  chains?: 'all' | SniperChain[];
+  /** A name for your own overview. */
+  label?: string;
+}
+
+export interface WebhookUpdateParams extends Partial<Omit<WebhookCreateParams, 'type' | 'events'>> {
+  /** The events of the webhook's type. */
+  events?: 'all' | WebhookEventType[] | SniperEventName[];
+  /** Sniper webhooks only: follow another wallet. */
+  address?: string;
   status?: 'active' | 'paused';
 }
 
-export interface Webhook {
+interface WebhookBase {
   id: string;
   label: string;
   url: string;
   status: WebhookStatus;
-  events: WebhookEventType[];
   chains: DeployerChain[];
-  min_tier: DeployerTier | 'all';
-  /** Empty: every deployer. */
-  deployers: string[];
   delivered_count: number;
   /** Events in a row that failed every attempt. */
   consecutive_failures: number;
@@ -2769,15 +3749,31 @@ export interface Webhook {
   created_at: string | null;
 }
 
-/** Only create() and rotateSecret() return the signing secret, so store it. */
-export interface WebhookWithSecret extends Webhook {
-  secret: string;
+export interface DeployerWebhook extends WebhookBase {
+  type: 'deployer';
+  events: WebhookEventType[];
+  min_tier: DeployerTier | 'all';
+  /** Empty: every deployer. */
+  deployers: string[];
 }
+
+export interface SniperWebhook extends WebhookBase {
+  type: 'sniper';
+  events: SniperEventName[];
+  /** The wallet it follows. */
+  address: string;
+}
+
+/** Check `type` to get at the fields of one kind. */
+export type Webhook = DeployerWebhook | SniperWebhook;
+
+/** Only create() and rotateSecret() return the signing secret, so store it. */
+export type WebhookWithSecret = Webhook & { secret: string };
 
 export interface WebhookDelivery {
   /** The event id, the same on every attempt. */
   id: string;
-  event: WebhookEventType;
+  event: WebhookEventType | SniperEventName;
   test: boolean;
   mint: string | null;
   ok: boolean;
@@ -2789,10 +3785,10 @@ export interface WebhookDelivery {
   at: string;
 }
 
-export interface WebhookDetails extends Webhook {
+export type WebhookDetails = Webhook & {
   /** The last 50 deliveries, newest first. */
   recent_deliveries: WebhookDelivery[];
-}
+};
 
 /** `data` of a webhook event: the same token and deployer blocks as the deployer feed. */
 export interface DeployerWebhookData {
@@ -2811,7 +3807,7 @@ export interface DeployerWebhookData {
   deployer: DeployerCard | null;
 }
 
-/** The body of a webhook call. */
+/** The body of a deployer webhook call. */
 export interface DeployerWebhookEvent {
   /** The same on every attempt. Use it to skip duplicates. */
   id: string;
@@ -2822,10 +3818,26 @@ export interface DeployerWebhookEvent {
   data: DeployerWebhookData;
 }
 
+/** The body of a sniper webhook call. `data` is the same as in the sniper stream. */
+export type SniperWebhookEvent = {
+  [K in SniperEventName]: {
+    /** The same on every attempt. Use it to skip duplicates. */
+    id: string;
+    event: K;
+    created_at: string;
+    /** true for events sent by webhooks.test(). They can show another wallet, and token is null when there was no recent event. */
+    test: boolean;
+    data: SniperEventDataByName[K];
+  };
+}[SniperEventName];
+
+/** The body of any webhook call, told apart by `event`. */
+export type WebhookEvent = DeployerWebhookEvent | SniperWebhookEvent;
+
 export interface WebhookTestResult extends WebhookDelivery {
   delivered: boolean;
   /** The event that was sent. */
-  payload: DeployerWebhookEvent;
+  payload: WebhookEvent;
 }
 
 function webhookPath(id: string, action = ''): string {
@@ -2835,8 +3847,15 @@ function webhookPath(id: string, action = ''): string {
   return `/webhooks/${encodeURIComponent(id)}${action}`;
 }
 
-function webhookBody(params: WebhookUpdateParams): Record<string, unknown> {
-  if (params.events !== undefined && params.events !== 'all') assertChoices(params.events, WEBHOOK_EVENTS, 'events');
+/** `type` is only known on create(). An update may carry the events of either type. */
+function webhookBody(params: WebhookUpdateParams, type?: WebhookType): Record<string, unknown> {
+  const events = type === 'sniper' ? SNIPER_EVENTS : type === 'deployer' ? WEBHOOK_EVENTS : [...WEBHOOK_EVENTS, ...SNIPER_EVENTS];
+  if (params.events !== undefined && params.events !== 'all') assertChoices(params.events, events, 'events');
+  for (const name of type === 'sniper' ? (['min_tier', 'deployers'] as const) : type === 'deployer' ? (['address'] as const) : []) {
+    if (params[name] !== undefined) {
+      throw new BadRequestError(`${name} is not used by ${type} webhooks`, { code: 'invalid_parameter', parameter: name });
+    }
+  }
   if (params.chains !== undefined && params.chains !== 'all') assertChoices(params.chains, DEPLOYER_CHAINS, 'chains');
   assertOne(params.min_tier, DEPLOYER_MIN_TIERS, 'min_tier');
   assertOne(params.status, ['active', 'paused'], 'status');
@@ -2850,8 +3869,10 @@ function webhookBody(params: WebhookUpdateParams): Record<string, unknown> {
 }
 
 /**
- * Deployer webhooks: a signed HTTPS call when a dev launches a token, a token
- * bonds, gets close to its bond or rugs. Chains: solana, bnb, base, eth, rh.
+ * Webhooks: a signed HTTPS call when something happens. Type 'deployer' (the
+ * default): a dev launches a token, a token bonds, gets close to its bond or
+ * rugs. Type 'sniper': one sniper wallet buys or sells. Chains: solana, bnb,
+ * base, eth, rh.
  *
  * Managing webhooks and tests are free, each delivered event costs 1 credit.
  * Needs your own API key, the public demo cannot use it. Check incoming calls
@@ -2862,11 +3883,19 @@ function webhookBody(params: WebhookUpdateParams): Record<string, unknown> {
  */
 export class WebhooksResource extends Resource {
   /** POST /v1/webhooks — the answer contains the signing `secret`. Store it, list() and get() do not show it. */
-  create(params: WebhookCreateParams): Promise<WebhookWithSecret> {
+  create(params: SniperWebhookCreateParams): Promise<SniperWebhook & { secret: string }>;
+  create(params: WebhookCreateParams): Promise<DeployerWebhook & { secret: string }>;
+  create(params: WebhookCreateParams | SniperWebhookCreateParams): Promise<WebhookWithSecret> {
     if (!params.url) {
       throw new BadRequestError('url is required', { code: 'missing_parameter', parameter: 'url' });
     }
-    return this.client.post<WebhookWithSecret>('/webhooks', webhookBody(params), { retry: 'rate-limit' });
+    assertOne(params.type, WEBHOOK_TYPES, 'type');
+    if (params.type === 'sniper' && !params.address) {
+      throw new BadRequestError('address is required', { code: 'missing_parameter', parameter: 'address' });
+    }
+    const { type, ...fields } = params;
+    const body = webhookBody(fields, type ?? 'deployer');
+    return this.client.post<WebhookWithSecret>('/webhooks', type ? { type, ...body } : body, { retry: 'rate-limit' });
   }
 
   /** GET /v1/webhooks — your webhooks with status and counters. */
@@ -2942,7 +3971,7 @@ async function subtleCrypto(): Promise<SubtleCrypto> {
  *   const event = await verifyWebhookSignature({ payload: rawBody, headers: req.headers, secret });
  *   if (event.event === 'rug') alert(event.data.token);
  */
-export async function verifyWebhookSignature(options: VerifyWebhookSignatureOptions): Promise<DeployerWebhookEvent> {
+export async function verifyWebhookSignature(options: VerifyWebhookSignatureOptions): Promise<WebhookEvent> {
   const { headers, secret } = options;
   const fail = (message: string, code: string) => new WebhookVerificationError(message, { code });
   if (!secret) throw fail('Missing webhook secret', 'missing_secret');
@@ -2984,7 +4013,7 @@ export async function verifyWebhookSignature(options: VerifyWebhookSignatureOpti
   }
 
   try {
-    return JSON.parse(new TextDecoder().decode(body)) as DeployerWebhookEvent;
+    return JSON.parse(new TextDecoder().decode(body)) as WebhookEvent;
   } catch {
     throw fail('The webhook body is not valid JSON', 'invalid_payload');
   }
@@ -2994,7 +4023,7 @@ export async function verifyWebhookSignature(options: VerifyWebhookSignatureOpti
 //  REALTIME (WEBSOCKET GATEWAY)
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call' | 'deployer';
+export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call' | 'deployer' | 'sniper';
 
 export interface GatewayEnvelope<T = unknown> {
   success: boolean;
@@ -3012,7 +4041,7 @@ export interface GatewayAck {
   filters?: unknown;
   warnings?: string[];
   message?: string;
-  /** Reply to listSubscriptions(): channel names for the core streams, filter objects for signal, bundle, holder, call and deployer. */
+  /** Reply to listSubscriptions(): channel names for the core streams, filter objects for signal, bundle, holder, call, deployer and sniper. */
   subscriptions?: Array<string | Record<string, unknown>>;
   /** Reply to listSubscriptions('marketcap'). */
   tokens?: string[];
@@ -3141,6 +4170,38 @@ export interface DeployerSubscription {
 }
 
 /**
+ * sniper: every trade of wallets that buy a token within 3 seconds of its first
+ * trade. Events: snipe (first buy), sniper_buy (buys again), sniper_sell (sells
+ * a part), sniper_exit (sold everything). Data: SniperStreamEvent. One
+ * subscription per chain: subscribing to the same chain again replaces its
+ * filters. Each delivered event costs 1 credit.
+ *
+ * Without filters you get every event of every sniper. On solana that is about
+ * 15 to 20 events per second, so set at least one filter there.
+ */
+export interface SniperSubscription {
+  stream: 'sniper';
+  /** '*' for every chain. Default: '*' */
+  blockchain?: SniperChain | '*';
+  /** Default: all four. */
+  events?: SniperEventName[];
+  /** Only these sniper wallets, up to 500. */
+  wallets?: string[];
+  /** Only these tokens, up to 500 addresses. */
+  mints?: string[];
+  /** Only tokens of these devs, up to 500. */
+  deployers?: string[];
+  /** Only wallets with at least 10 snipes at 10 different devs in 30 days. Default: false */
+  confirmed_only?: boolean;
+  /** Leave out trades below this value in USD. */
+  min_value_usd?: number;
+  /** Only snipes whose first buy came within this many seconds. */
+  max_entry_seconds?: number;
+  /** Only wallets with at least this win rate, 0–100 percent. */
+  min_win_rate?: number;
+}
+
+/**
  * Distributed across every chain so the chain/type pairing is enforced inside
  * subscribe() too. Without the mapped type, WalletTypeFor<Chain> would collapse
  * into the union of all types and { blockchain: 'base', type: 'whale' } would
@@ -3153,6 +4214,7 @@ export type Subscription =
   | BundleSubscription
   | CallSubscription
   | DeployerSubscription
+  | SniperSubscription
   | { [C in Chain]: HolderSubscription<C> }[Chain]
   | { [C in Chain]: BalanceSubscription<C> }[Chain];
 
@@ -3400,10 +4462,10 @@ export class CabalSpyRealtime {
   subscribe(sub: Subscription): this {
     validateSubscription(sub);
     // bundle is Solana only, so send it explicitly rather than relying on
-    // the server default. call and deployer default to every chain.
+    // the server default. call, deployer and sniper default to every chain.
     const normalized: Subscription =
       sub.stream === 'bundle' ? ({ ...sub, blockchain: 'solana' } as Subscription)
-        : sub.stream === 'call' || sub.stream === 'deployer'
+        : sub.stream === 'call' || sub.stream === 'deployer' || sub.stream === 'sniper'
           ? ({ ...sub, blockchain: sub.blockchain ?? '*' } as Subscription)
         : sub;
     this.subs.set(CabalSpyRealtime.key(normalized), normalized);
@@ -3427,7 +4489,7 @@ export class CabalSpyRealtime {
 
   unsubscribe(sub: Subscription): this {
     const normalized: Subscription =
-      (sub.stream === 'call' || sub.stream === 'deployer') && sub.blockchain === undefined
+      (sub.stream === 'call' || sub.stream === 'deployer' || sub.stream === 'sniper') && sub.blockchain === undefined
         ? ({ ...sub, blockchain: '*' } as Subscription)
         : sub;
     this.subs.delete(CabalSpyRealtime.key(normalized));
@@ -3445,7 +4507,7 @@ export class CabalSpyRealtime {
    * Asks the server for its list of subscriptions. The reply arrives as 'ack'
    * (type 'subscriptions', or e.g. 'deployer_subscriptions' when a stream is given).
    * Without a stream the server lists the tx, count and balance channels; signal,
-   * bundle, holder, call and deployer subscriptions are listed per stream.
+   * bundle, holder, call, deployer and sniper subscriptions are listed per stream.
    */
   listSubscriptions(stream?: StreamName | 'marketcap'): this {
     this.send(stream ? { op: 'subscriptions', stream } : { op: 'subscriptions' });
@@ -3528,6 +4590,38 @@ function validateSubscription(sub: Subscription): void {
         code: 'invalid_parameter',
         parameter: 'min_value_usd',
       });
+    }
+    return;
+  }
+
+  if (sub.stream === 'sniper') {
+    if (sub.blockchain !== undefined && sub.blockchain !== '*') assertSniperChain(sub.blockchain);
+    if (sub.events !== undefined) assertChoices(sub.events, SNIPER_EVENTS, 'events');
+    for (const name of ['wallets', 'mints', 'deployers'] as const) {
+      const list = sub[name];
+      if (list !== undefined && list.length === 0) {
+        // The gateway reads an empty list as "no filter", which would deliver (and charge) every event.
+        throw new BadRequestError(`${name} must not be empty. Leave it out for all ${name}`, {
+          code: 'invalid_parameter',
+          parameter: name,
+        });
+      }
+      if (list !== undefined && list.length > SNIPER_STREAM_MAX_LIST) {
+        throw new BadRequestError(
+          `At most ${SNIPER_STREAM_MAX_LIST} ${name} per subscription, received ${list.length}`,
+          { code: 'invalid_parameter', parameter: name },
+        );
+      }
+    }
+    for (const name of ['min_value_usd', 'max_entry_seconds', 'min_win_rate'] as const) {
+      const value = sub[name];
+      const max = name === 'min_win_rate' ? 100 : Infinity;
+      if (value !== undefined && !(value >= 0 && value <= max)) {
+        throw new BadRequestError(`${name} must be ${max === 100 ? 'between 0 and 100' : '0 or higher'}`, {
+          code: 'invalid_parameter',
+          parameter: name,
+        });
+      }
     }
     return;
   }

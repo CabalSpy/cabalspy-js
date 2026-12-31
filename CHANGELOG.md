@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.9.0 — unreleased
+
+The Sniper API: wallets whose first buy of a token lands within 3 seconds of its first trade. Chains: solana, bnb, base, eth, rh. Tracking started on 2026-12-29.
+
+New
+- `client.snipers`: `leaderboard()`, `profile()`, `snipes()`, `activity()`, `calendar()`, `linked()`, `stats()`, with `iterateLeaderboard()`, `iterateSnipes()` and `iterateActivity()`
+- `client.tokens`: `snipers()`, `firstBuyers()`, `sniperChart()`, `snipersBatch()`
+- `client.deployers.snipers()`: wallets that snipe a dev again and again
+- `client.wallets.classify()`: is a wallet a sniper, KOL, smart money wallet or deployer, up to 100 per request
+- Stream `sniper` with the events `snipe`, `sniper_buy`, `sniper_sell` and `sniper_exit` and filters for wallets, tokens, devs, value, entry time and win rate. An empty list is refused, because the gateway would read it as "everything"
+- Webhooks of type `sniper` follow one wallet: `webhooks.create({ type: 'sniper', url, address })`
+
+Changed types
+- `Webhook` is now `DeployerWebhook | SniperWebhook`. Check `type === 'deployer'` before you read `min_tier` or `deployers`
+- `verifyWebhookSignature()` returns `DeployerWebhookEvent | SniperWebhookEvent`, told apart by `event`
+
 ## 0.8.0 — 2026-12-29
 
 Everything the Deployer API offers, almost bonded tokens and webhooks.

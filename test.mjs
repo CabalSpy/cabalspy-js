@@ -20,6 +20,7 @@ import {
   MARKETCAP_CHAINS,
   MARKETCAP_CHAINS_REST,
   NotFoundError,
+  SNIPER_CHAINS,
   UNREALIZED_PNL_CHAINS_REST,
   WebhookVerificationError,
   verifyWebhookSignature,
@@ -794,4 +795,144 @@ test('channel subscriptions come back after a reconnect, ended ones do not', asy
     { op: 'subscribe', channel: 'tx.solana.smart.*' },
   ]);
   rt.close();
+});
+
+// ── 0.9.0 ──────────────────────────────────────────────────────────────────
+
+test('sniper GET methods call the right path with every parameter', async () => {
+  const fetch = mockFetch({ body: envelope({}) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const page = { limit: 10, cursor: 'c1' };
+  const cases = [
+    [client.snipers.leaderboard.bind(client.snipers), '/v1/snipers/leaderboard', {
+      blockchain: 'solana', period: '7d', sort: 'net_pnl', min_snipes: 20, min_win_rate: 50, min_pnl_usd: 100, min_volume_usd: 1000,
+      max_median_hold_seconds: 60, launchpad: 'pumpfun', exclude_kol: true, ...page,
+    }],
+    [client.snipers.profile.bind(client.snipers), '/v1/snipers/profile', { blockchain: 'bnb', address: W, period: 'all' }],
+    [client.snipers.snipes.bind(client.snipers), '/v1/snipers/snipes', {
+      blockchain: 'solana', address: W, period: '1d', status: 'sold_all', class: 'block_0', launchpad: 'pumpfun', deployer: 'D',
+      min_invested_usd: 50, sort: 'hold', include: 'trades', ...page,
+    }],
+    [client.snipers.activity.bind(client.snipers), '/v1/snipers/activity', {
+      blockchain: 'rh', address: W, mint: 'm', deployer: 'D', type: 'sniper_exit', min_value_usd: 5, since: '2026-12-30', until: 1767139200000,
+      confirmed_only: true, ...page,
+    }],
+    [client.snipers.calendar.bind(client.snipers), '/v1/snipers/calendar', { blockchain: 'eth', address: W, from: '2026-12-29', to: '2026-12-31' }],
+    [client.snipers.linked.bind(client.snipers), '/v1/snipers/linked', { blockchain: 'base', address: W, ...page }],
+    [client.snipers.stats.bind(client.snipers), '/v1/snipers/stats', { blockchain: 'solana', period: '30d' }],
+    [client.tokens.snipers.bind(client.tokens), '/v1/tokens/snipers', {
+      blockchain: 'solana', mint: 'm', status: 'holding', class: 'under_1s', sort: 'pnl', confirmed_only: true, include: 'trades', ...page,
+    }],
+    [client.tokens.firstBuyers.bind(client.tokens), '/v1/tokens/first-buyers', {
+      blockchain: 'solana', mint: 'm', role: 'same_block_group', status: 'unknown', ...page,
+    }],
+    [client.tokens.sniperChart.bind(client.tokens), '/v1/tokens/snipers/chart', { blockchain: 'solana', mint: 'm', interval: '1m' }],
+    [client.deployers.snipers.bind(client.deployers), '/v1/deployers/snipers', { blockchain: 'solana', address: 'D', ...page }],
+  ];
+  for (const [call, url, params] of cases) {
+    await call(params);
+    assert.equal(path(fetch.calls.at(-1)), url);
+    assert.deepEqual(query(fetch.calls.at(-1)), Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])), url);
+  }
+});
+
+test('tokens.snipersBatch() and wallets.classify() post their lists', async () => {
+  const fetch = mockFetch({ body: envelope({ tokens: [{ mint: 'm', found: false, summary: null }] }) }, { body: envelope({ wallets: [{ is_sniper: true }] }) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  assert.equal((await client.tokens.snipersBatch({ blockchain: 'solana', mints: ['m'] })).tokens[0].found, false);
+  assert.equal((await client.wallets.classify({ blockchain: 'bnb', addresses: [W] })).wallets[0].is_sniper, true);
+  assert.deepEqual(fetch.calls.map((c) => `${c.init.method} ${path(c)}`), ['POST /v1/tokens/snipers/batch', 'POST /v1/wallets/classify']);
+  assert.deepEqual(JSON.parse(fetch.calls[0].init.body), { blockchain: 'solana', mints: ['m'] });
+  assert.deepEqual(JSON.parse(fetch.calls[1].init.body), { blockchain: 'bnb', addresses: [W] });
+});
+
+test('sniper methods reject wrong chains, choices and list sizes before any request', () => {
+  const fetch = mockFetch({ body: envelope({}) });
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const parameter = (name) => (err) => err.code !== undefined && err.parameter === name;
+  assert.ok(!SNIPER_CHAINS.includes('elysium'));
+  for (const name of ['leaderboard', 'profile', 'snipes', 'activity', 'calendar', 'linked', 'stats', 'iterateSnipes']) {
+    assert.throws(() => client.snipers[name]({ blockchain: 'elysium', address: W }), parameter('blockchain'), name);
+  }
+  for (const name of ['snipers', 'firstBuyers', 'sniperChart']) {
+    assert.throws(() => client.tokens[name]({ blockchain: 'elysium', mint: 'm' }), parameter('blockchain'), name);
+  }
+  assert.throws(() => client.deployers.snipers({ blockchain: 'elysium', address: W }), parameter('blockchain'));
+  assert.throws(() => client.snipers.leaderboard({ blockchain: 'solana', period: '6h' }), parameter('period'));
+  assert.throws(() => client.snipers.leaderboard({ blockchain: 'solana', sort: 'pnl' }), parameter('sort'));
+  assert.throws(() => client.snipers.snipes({ blockchain: 'solana', address: W, class: 'under_5s' }), parameter('class'));
+  assert.throws(() => client.snipers.activity({ blockchain: 'solana', type: 'launch' }), parameter('type'));
+  assert.throws(() => client.tokens.firstBuyers({ blockchain: 'solana', mint: 'm', role: 'kol' }), parameter('role'));
+  assert.throws(() => client.tokens.sniperChart({ blockchain: 'solana', mint: 'm', interval: '2m' }), parameter('interval'));
+  assert.throws(() => client.tokens.snipersBatch({ blockchain: 'solana', mints: [] }), parameter('mints'));
+  assert.throws(() => client.tokens.snipersBatch({ blockchain: 'solana', mints: Array(51).fill('m') }), parameter('mints'));
+  assert.throws(() => client.wallets.classify({ blockchain: 'solana', addresses: Array(101).fill(W) }), parameter('addresses'));
+  assert.equal(fetch.calls.length, 0);
+});
+
+test('snipers.iterateSnipes() follows next_cursor and an unknown wallet is a NotFoundError', async () => {
+  const fetch = mockFetch(
+    { body: envelope({ snipes: [{ token: { mint: 'a' } }] }, { limit: 1, has_more: true, next_cursor: 's1' }) },
+    { body: envelope({ snipes: [{ token: { mint: 'b' } }] }, { limit: 1, has_more: false, next_cursor: null }) },
+    { status: 404, body: { success: false, error: { code: 'sniper_not_found', message: 'not seen' } } },
+  );
+  const client = new CabalSpy({ apiKey: 'k', fetch });
+  const mints = [];
+  for await (const s of client.snipers.iterateSnipes({ blockchain: 'solana', address: W, limit: 1 })) mints.push(s.token.mint);
+  assert.deepEqual(mints, ['a', 'b']);
+  assert.equal(query(fetch.calls[1]).cursor, 's1');
+  await assert.rejects(client.snipers.profile({ blockchain: 'solana', address: W }), (err) => err instanceof NotFoundError && err.code === 'sniper_not_found');
+});
+
+test('the sniper stream takes its filters, defaults to every chain and replaces a subscription', async () => {
+  const { rt, sent, receive } = await fakeRealtime();
+  const sub = {
+    stream: 'sniper', blockchain: 'solana', events: ['snipe', 'sniper_exit'], wallets: [W], mints: ['m'], deployers: ['D'],
+    confirmed_only: true, min_value_usd: 100, max_entry_seconds: 1, min_win_rate: 50,
+  };
+  rt.subscribe(sub);
+  assert.deepEqual(sent.at(-1), { op: 'subscribe', ...sub });
+  rt.subscribe({ stream: 'sniper', events: ['snipe'] });
+  assert.deepEqual(sent.at(-1), { op: 'subscribe', stream: 'sniper', events: ['snipe'], blockchain: '*' });
+  rt.unsubscribe({ stream: 'sniper' });
+  assert.deepEqual(sent.at(-1), { op: 'unsubscribe', stream: 'sniper', blockchain: '*' });
+  rt.listSubscriptions('sniper');
+  assert.deepEqual(sent.at(-1), { op: 'subscriptions', stream: 'sniper' });
+
+  const bad = { blockchain: 'elysium', events: ['launch'], wallets: Array(501).fill(W), mints: [], min_value_usd: -1, max_entry_seconds: NaN, min_win_rate: 101 };
+  for (const [name, value] of Object.entries(bad)) {
+    assert.throws(() => rt.subscribe({ stream: 'sniper', [name]: value }), (err) => err.parameter === name, name);
+  }
+
+  const got = [];
+  rt.on('sniper_exit', (msg) => got.push(msg.data.pnl.realized_usd));
+  receive({ success: true, channel: 'sniper.solana', event: 'sniper_exit', data: { wallet: W, exit_type: 'sold_all', pnl: { realized_usd: -8.24 } } });
+  assert.deepEqual(got, [-8.24]);
+  rt.close();
+});
+
+test('sniper webhooks need one address and refuse deployer fields', async () => {
+  const fetch = mockFetch({ status: 201, body: envelope({ id: 'wh_2', type: 'sniper', address: W, secret: 'whsec_c' }) });
+  const { webhooks } = new CabalSpy({ apiKey: 'k', fetch });
+  const url = HOOK.url;
+  const created = await webhooks.create({ type: 'sniper', url, address: W, events: ['snipe', 'sniper_exit'], chains: ['solana'], label: 'Bot' });
+  assert.equal(created.address, W);
+  assert.deepEqual(JSON.parse(fetch.calls[0].init.body), { type: 'sniper', url, address: W, events: ['snipe', 'sniper_exit'], chains: ['solana'], label: 'Bot' });
+  await webhooks.update('wh_2', { address: 'other', events: ['sniper_sell'] });
+  assert.deepEqual(JSON.parse(fetch.calls[1].init.body), { address: 'other', events: ['sniper_sell'] });
+
+  assert.throws(() => webhooks.create({ type: 'sniper', url }), (err) => err.parameter === 'address');
+  assert.throws(() => webhooks.create({ type: 'sniper', url, address: W, events: ['rug'] }), (err) => err.parameter === 'events');
+  assert.throws(() => webhooks.create({ type: 'sniper', url, address: W, min_tier: 'good' }), (err) => err.parameter === 'min_tier');
+  assert.throws(() => webhooks.create({ url, address: W }), (err) => err.parameter === 'address');
+  assert.throws(() => webhooks.create({ url, events: ['snipe'] }), (err) => err.parameter === 'events');
+  assert.throws(() => webhooks.create({ type: 'kol', url }), (err) => err.parameter === 'type');
+  assert.equal(fetch.calls.length, 2);
+});
+
+test('verifyWebhookSignature() returns sniper events', async () => {
+  const payload = JSON.stringify({ id: 'evt_2', event: 'sniper_exit', created_at: '2026-12-31T18:18:27Z', test: false, data: { wallet: W, exit_type: 'sold_all' } });
+  const event = await verifyWebhookSignature({ payload, headers: signed(payload), secret: SECRET });
+  assert.equal(event.event, 'sniper_exit');
+  assert.equal(event.data.wallet, W);
 });

@@ -1,7 +1,7 @@
 {
   "name": "cabalspy",
-  "version": "0.8.0",
-  "description": "Official TypeScript SDK for the CabalSpy API: 6,000+ KOL, smart money and whale wallets on Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium, and 380,000+ token deployers on five of them. Trades, signals, calls, PnL, holders, bundles, almost bonded tokens and webhooks over REST and WebSocket.",
+  "version": "0.9.0",
+  "description": "Official TypeScript SDK for the CabalSpy API: 6,000+ KOL, smart money and whale wallets on Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium, and 380,000+ token deployers and sniper wallets on five of them. Trades, signals, calls, PnL, holders, bundles, almost bonded tokens and webhooks over REST and WebSocket.",
   "keywords": [
     "cabalspy",
     "kol",
@@ -29,6 +29,9 @@
     "dev-wallet",
     "token-launches",
     "almost-bonded",
+    "sniper",
+    "sniper-api",
+    "sniper-wallets",
     "webhooks",
     "websocket",
     "realtime",

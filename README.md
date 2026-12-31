@@ -1,8 +1,8 @@
-# CabalSpy SDK — KOL, smart money and token deployer tracking API
+# CabalSpy SDK — KOL, smart money, token deployer and sniper tracking API
 
 Official TypeScript client for the **CabalSpy API**: a multichain **KOL wallet tracking API** covering **Solana, BNB Chain, Base, Ethereum, Robinhood Chain and Elysium**.
 
-Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees. REST, eight WebSocket streams and signed webhooks.
+Track what 6,000+ labeled wallets — Key Opinion Leaders, smart money wallets and whales — are actually buying — in real time, with PnL, holder data, cluster signals, bundle detection and our curated calls. Check the token deployer behind a launch: 380,000+ deployer wallets and 2.7M+ launches on 5 chains, with bond rate, rugs, dev trades and creator fees. Follow the snipers that buy a token within 3 seconds of its first trade. REST, nine WebSocket streams and signed webhooks.
 
 For each token you also get its **snipers** and **insiders**: how many there are and how much of the supply they hold (supply share on 5 chains, insider count on 6).
 
@@ -85,6 +85,7 @@ rt.on('kol_bundle',      (msg) => console.log('bundle', msg.data));
 rt.on('call',            (msg) => console.log('call', msg.data.tier_label, msg.data.token.symbol));
 rt.on('migration',       (msg) => console.log('migration', msg.data.token.token_symbol, msg.data.deployer.tier));
 rt.on('dev_sell',        (msg) => console.log('dev sold', msg.data.token.token_symbol, msg.data.trade.value_usd));
+rt.on('sniper_exit',     (msg) => console.log('sniper out', msg.data.wallet, msg.data.pnl.realized_usd));
 
 await rt.connect();
 
@@ -98,6 +99,7 @@ rt.subscribe({
 rt.subscribe({ stream: 'call', blockchain: 'solana', tiers: ['good'] }); // or omit blockchain for every chain
 rt.subscribe({ stream: 'deployer', events: ['migration'], min_tier: 'good' }); // every chain
 rt.subscribe({ stream: 'deployer', blockchain: 'solana', events: ['dev_sell'], min_value_usd: 100 });
+rt.subscribe({ stream: 'sniper', blockchain: 'solana', events: ['sniper_exit'], confirmed_only: true, min_value_usd: 100 });
 rt.subscribe({ stream: 'holder', blockchain: 'solana', token: 'MINT_ADDRESS', mode: 'full', mc_interval: 5 });
 ```
 
@@ -198,6 +200,7 @@ client.wallets.list({ blockchain: 'eth', type: 'whale' });
 | `wallets.pnlCalendar({ blockchain, address })` | `GET /v1/wallet/pnl_calendar` |
 | `wallets.connections({ blockchain, address, limit? })` | `GET /v1/wallets/connections` |
 | `wallets.batch({ blockchain, type?, addresses, fields?, period? })` | `POST /v1/wallets/batch` |
+| `wallets.classify({ blockchain, addresses })` | `POST /v1/wallets/classify`, see [Snipers](#snipers) |
 
 `wallets.list` and `wallets.leaderboard` return **everything** when `limit` is omitted. `wallets.history`
 defaults to 500 and caps at 1000. Batch requests take at most 100 addresses.
@@ -213,6 +216,7 @@ defaults to 500 and caps at 1000. Batch requests take at most 100 addresses.
 | `tokens.batch({ blockchain, type, mints, fields? })` | `POST /v1/tokens/batch` |
 | `tokens.deployer({ blockchain, mint })` | `GET /v1/tokens/deployer`, see [Deployers](#deployers) |
 | `tokens.almostBonded({ blockchain, min_progress?, max_progress?, min_tier?, sort?, include_stalled?, min_velocity?, max_age_minutes?, launchpad?, limit? })` | `GET /v1/tokens/almost-bonded` |
+| `tokens.snipers`, `tokens.firstBuyers`, `tokens.sniperChart`, `tokens.snipersBatch` | see [Snipers](#snipers) |
 
 Omitting `type` merges all wallet types of that chain. Batch takes at most 100 mints.
 
@@ -335,11 +339,61 @@ rt.subscribe({ stream: 'deployer', blockchain: 'solana', events: ['migration'], 
 - When `pending` is not empty, parts of the answer were still loading. Ask again after a few seconds
 - Timestamps on these endpoints are ISO 8601 UTC
 
+### Snipers
+
+A sniper is a wallet whose first buy of a token lands within 3 seconds of the token's first trade (on Ethereum: in the
+launch block) and is worth at least $1. Every later trade of the wallet in that token is tracked too. Chains: `solana`,
+`bnb`, `base`, `eth`, `rh`. Tracking started on 2026-12-29, so longer periods only hold data since then.
+
+```ts
+// The best snipers this week, without KOL wallets
+const { leaderboard } = await client.snipers.leaderboard({ blockchain: 'solana', period: '7d', min_snipes: 20, exclude_kol: true });
+
+// How does one of them work, and what is it still holding?
+const wallet = leaderboard[0].wallet;
+const profile = await client.snipers.profile({ blockchain: 'solana', address: wallet });
+console.log(profile.speed.median_entry_seconds, 's after launch, holds', profile.holding.median_hold_seconds, 's');
+const { snipes } = await client.snipers.snipes({ blockchain: 'solana', address: wallet, status: 'holding' });
+
+// Who sniped this token, and how much do they still hold?
+const { summary, snipers } = await client.tokens.snipers({ blockchain: 'solana', mint: 'MINT_ADDRESS', include: 'trades' });
+console.log(summary.snipers_total, 'snipers hold', summary.held_supply_pct, '%');
+
+// Exits of confirmed snipers, live
+rt.subscribe({ stream: 'sniper', blockchain: 'solana', events: ['sniper_exit'], confirmed_only: true });
+```
+
+| Method | Endpoint |
+|---|---|
+| `snipers.leaderboard({ blockchain, period?, sort?, min_snipes?, min_win_rate?, min_pnl_usd?, min_volume_usd?, max_median_hold_seconds?, launchpad?, exclude_kol?, limit?, cursor? })` | `GET /v1/snipers/leaderboard` |
+| `snipers.profile({ blockchain, address, period? })` | `GET /v1/snipers/profile` |
+| `snipers.snipes({ blockchain, address, period?, status?, class?, launchpad?, deployer?, min_invested_usd?, sort?, include?, limit?, cursor? })` | `GET /v1/snipers/snipes` |
+| `snipers.activity({ blockchain, address?, mint?, deployer?, type?, min_value_usd?, since?, until?, confirmed_only?, limit?, cursor? })` | `GET /v1/snipers/activity` |
+| `snipers.calendar({ blockchain, address, from?, to? })` | `GET /v1/snipers/calendar` |
+| `snipers.linked({ blockchain, address, limit?, cursor? })` | `GET /v1/snipers/linked` |
+| `snipers.stats({ blockchain, period? })` | `GET /v1/snipers/stats` |
+| `snipers.iterateLeaderboard`, `iterateSnipes`, `iterateActivity` | every page, item by item |
+| `tokens.snipers({ blockchain, mint, status?, class?, sort?, confirmed_only?, include?, limit?, cursor? })` | `GET /v1/tokens/snipers` |
+| `tokens.firstBuyers({ blockchain, mint, role?, status?, limit?, cursor? })` | `GET /v1/tokens/first-buyers` |
+| `tokens.sniperChart({ blockchain, mint, interval? })` | `GET /v1/tokens/snipers/chart` |
+| `tokens.snipersBatch({ blockchain, mints })` | `POST /v1/tokens/snipers/batch`, up to 50 tokens |
+| `deployers.snipers({ blockchain, address, limit?, cursor? })` | `GET /v1/deployers/snipers` |
+| `wallets.classify({ blockchain, addresses })` | `POST /v1/wallets/classify`, up to 100 wallets |
+
+- Classes: `block_0` (same block as the first trade), `under_1s`, `under_3s`
+- `confirmed_sniper`: at least 10 snipes at 10 different devs within 30 days
+- Periods: `1d`, `7d`, `30d`, `all`. PnL is proceeds minus invested of the tracked trades, `null` means not known
+- Stream: `{ stream: 'sniper', blockchain?, events?, wallets?, mints?, deployers?, confirmed_only?, min_value_usd?, max_entry_seconds?, min_win_rate? }`,
+  events `snipe` (first buy), `sniper_buy` (buys again), `sniper_sell` (sells a part) and `sniper_exit` (sold everything), up to 500
+  entries per list, 1 credit per delivered event. Without filters Solana sends about 15 to 20 events per second, so use filters
+
 ### Webhooks
 
 Get a signed HTTPS call when a dev launches a token (`launch`), a token bonds (`migration`), gets close to its bond
 (`almost_bonded`: `solana`, `bnb`, `rh`) or rugs (`rug`), without an open connection. Each delivered event costs 1 credit,
 managing webhooks and tests are free. An account can have 10 webhooks. The public demo cannot use them.
+
+A webhook of type `sniper` follows the trades of exactly one sniper wallet. For many wallets use the `sniper` stream.
 
 ```ts
 const hook = await client.webhooks.create({
@@ -349,6 +403,13 @@ const hook = await client.webhooks.create({
   min_tier: 'good',
 });
 await saveSecret(hook.id, hook.secret); // the secret is shown only here
+
+await client.webhooks.create({
+  type: 'sniper',
+  url: 'https://yourapp.com/hooks/cabalspy',
+  address: 'SNIPER_WALLET',
+  events: ['snipe', 'sniper_exit'], // default: all four
+});
 ```
 
 Check the signature of every call before you trust it. Pass the raw body, not parsed JSON:
@@ -371,6 +432,7 @@ export async function POST(request: Request) {
 | Method | Endpoint |
 |---|---|
 | `webhooks.create({ url, events?, chains?, min_tier?, deployers?, label? })` | `POST /v1/webhooks` |
+| `webhooks.create({ type: 'sniper', url, address, events?, chains?, label? })` | `POST /v1/webhooks`, the type cannot be changed later |
 | `webhooks.list()` | `GET /v1/webhooks` |
 | `webhooks.get(id)` | `GET /v1/webhooks/{id}`, with the last 50 deliveries |
 | `webhooks.update(id, { ..., status? })` | `PATCH /v1/webhooks/{id}`, `status` is `active` or `paused` |
@@ -419,7 +481,7 @@ try {
 | `AuthenticationError` | 401 | `missing_api_key` |
 | `PermissionError` | 403 | `invalid_api_key` |
 | `InsufficientCreditsError` | 403 | `insufficient_credits` |
-| `NotFoundError` | 404 | `wallet_not_found`, `token_not_found`, `deployer_not_found`, `webhook_not_found` |
+| `NotFoundError` | 404 | `wallet_not_found`, `token_not_found`, `deployer_not_found`, `sniper_not_found`, `webhook_not_found` |
 | `RateLimitError` | 429 | `rate_limit_exceeded` |
 | `DemoLimitError` | 429 | `demo_limit_reached` (subclass of `RateLimitError`, not retried) |
 | `ServerError` | 5xx | `internal_error`, `service_unavailable` |
@@ -474,7 +536,7 @@ Never hardcode the key. Read it from the environment or a secret manager.
 
 ## Raw access
 
-Lists and most deployer methods have a `*Raw` variant returning the full envelope (`data`, `pagination`, `meta`,
+Lists and most deployer and sniper methods have a `*Raw` variant returning the full envelope (`data`, `pagination`, `meta`,
 `rateLimit`, `creditsCharged`, `status`). For everything else, call the client directly:
 
 ```ts
