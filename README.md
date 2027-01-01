@@ -6,7 +6,7 @@
 npm install cabalspy
 ```
 
-40+ REST endpoints, 9 WebSocket streams and webhooks, fully typed. Free plan, no credit card. [Website](https://www.cabalspy.xyz/) · [Docs](https://docs.cabalspy.xyz/) · [Free API key](https://apidashboard.cabalspy.xyz/register) · [Pricing](https://www.cabalspy.xyz/pricing/)
+40+ REST endpoints, 10 WebSocket streams and webhooks, fully typed. Free plan, no credit card. [Website](https://www.cabalspy.xyz/) · [Docs](https://docs.cabalspy.xyz/) · [Free API key](https://apidashboard.cabalspy.xyz/register) · [Pricing](https://www.cabalspy.xyz/pricing/)
 
 ## What you get
 
@@ -22,7 +22,7 @@ npm install cabalspy
 | **[Signals](https://www.cabalspy.xyz/use-cases/kol-signals/)** | Cluster buys, entries and exits of KOL and smart money wallets | all 6 |
 | **[Bundle detection](https://www.cabalspy.xyz/use-cases/kol-bundle-detection/)** | KOLs that buy together with hidden side wallets | Solana |
 | **[Crypto Calls API](https://www.cabalspy.xyz/calls-api/)** | Curated token calls with measured 24-hour performance | Solana, BNB Chain, Ethereum, Robinhood Chain |
-| **Live data** | 9 WebSocket streams and signed webhooks for launches, bonds, rugs and the trades of a sniper wallet | see [docs](https://docs.cabalspy.xyz/get-started) |
+| **Live data** | 10 WebSocket streams and signed webhooks for launches, bonds, rugs and the trades of a sniper wallet | see [docs](https://docs.cabalspy.xyz/get-started) |
 
 Tier and bond rate exist on Solana, BNB Chain and Robinhood Chain, almost bonded tokens too. Snipers are tracked since December 29, 2026.
 
@@ -94,6 +94,17 @@ const stats = await client.calls.stats({ period: '30d' });
 console.log(stats.totals.hit_rate['2x'], '% of calls reached 2x within 24 h');
 ```
 
+## Swaps, transfers and fees
+
+```ts
+const { movements } = await client.wallets.movements({
+  blockchain: 'solana', address: 'WALLET', category: ['swap', 'transfer'], limit: 50,
+});
+```
+
+`transactions.movements()` does the same for all wallets of a chain and `tokens.movements()` for one token. Trades carry
+`paid_with`, `network_fee`, `tip`, `platform_fee` and `value_without_fees`; they are null for older trades.
+
 ## Realtime
 
 One socket, all streams. Subscriptions survive reconnects automatically.
@@ -104,6 +115,7 @@ import { WebSocket } from 'ws'; // Node < 22 only
 const rt = client.realtime({ WebSocketImpl: WebSocket });
 
 rt.on('position_update', (msg) => console.log('trade', msg.data));
+rt.on('wallet_activity', (msg) => console.log('move', msg.data.activity.category, msg.data.activity.token_symbol));
 rt.on('signal',          (msg) => console.log('signal', msg.data));
 rt.on('kol_bundle',      (msg) => console.log('bundle', msg.data));
 rt.on('call',            (msg) => console.log('call', msg.data.tier_label, msg.data.token.symbol));
@@ -114,6 +126,7 @@ rt.on('sniper_exit',     (msg) => console.log('sniper out', msg.data.wallet, msg
 await rt.connect();
 
 rt.subscribe({ stream: 'tx', blockchain: 'solana', type: 'kol', token: '*' });
+rt.subscribe({ stream: 'activity', blockchain: 'solana', type: 'kol', category: 'swap' }); // or transfer, liquidity, other
 rt.subscribe({ stream: 'bundle', token: 'MINT_ADDRESS', mode: 'full', mc_interval: 5 });
 rt.subscribe({
   stream: 'signal',

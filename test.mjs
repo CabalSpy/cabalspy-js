@@ -936,3 +936,45 @@ test('verifyWebhookSignature() returns sniper events', async () => {
   assert.equal(event.event, 'sniper_exit');
   assert.equal(event.data.wallet, W);
 });
+
+test('movements() sends the category to all three routes and returns the moves', async () => {
+  const move = { tx_signature: 's', category: 'swap', subcategory: 'token_token' };
+  const urls = [];
+  const fetch = async (url) => {
+    urls.push(new URL(String(url)));
+    const last = urls.at(-1).searchParams.has('cursor');
+    return new Response(JSON.stringify({ success: true, data: { movements: [move] }, pagination: { limit: 1, total: null, has_more: !last, next_cursor: last ? null : 'c' }, meta: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  const c = new CabalSpy({ apiKey: 'k', fetch });
+  const r = await c.wallets.movements({ blockchain: 'solana', address: 'w', category: ['swap', 'transfer'] });
+  assert.deepEqual(r.movements, [move]);
+  await c.tokens.movements({ blockchain: 'bnb', mint: 'm', category: 'transfer' });
+  await c.transactions.movements({ blockchain: 'base', type: 'smart', category: 'liquidity' });
+  await c.transactions.movements({ blockchain: 'base', type: 'smart', category: 'other', minutes: 5 });
+  assert.deepEqual(urls.map((u) => u.pathname), ['/v1/wallets/history', '/v1/tokens/transactions', '/v1/transactions/latest', '/v1/transactions/timerange']);
+  assert.deepEqual(urls.map((u) => u.searchParams.get('category')), ['swap,transfer', 'transfer', 'liquidity', 'other']);
+  let pages = 0;
+  for await (const page of c.wallets.iterateMovements({ blockchain: 'solana', address: 'w', category: 'swap' })) pages += page.data.movements.length;
+  assert.equal(pages, 2);
+  const before = urls.length;
+  for (const bad of [{ category: 'trade' }, { category: [] }, { category: 'swap', type: 'whale' }]) {
+    await assert.rejects(async () => c.transactions.movements({ blockchain: 'solana', type: 'kol', ...bad }));
+  }
+  assert.equal(urls.length, before);
+});
+
+test('activity subscriptions of different categories are kept apart', () => {
+  const rt = new CabalSpyRealtime('wss://x', 'k', { pingInterval: 0, reconnect: false });
+  const base = { stream: 'activity', blockchain: 'solana', type: 'kol' };
+  rt.subscribe({ ...base, category: 'swap' });
+  rt.subscribe({ ...base, category: 'transfer' });
+  assert.equal(rt.subs.size, 2);
+  rt.unsubscribe({ ...base, category: 'swap' });
+  assert.deepEqual([...rt.subs.values()].map((s) => s.category), ['transfer']);
+  rt.subscribeChannel('activity.solana.kol.swap');
+  rt.unsubscribe({ ...base, category: 'swap' });
+  assert.equal(rt.channels.size, 0);
+  for (const bad of [{ type: 'whale' }, { category: 'trade' }, { blockchain: undefined }]) {
+    assert.throws(() => rt.subscribe({ ...base, ...bad }));
+  }
+});

@@ -334,7 +334,7 @@ export interface CabalSpyOptions {
 
 const DEFAULT_BASE_URL = 'https://api.cabalspy.xyz/v1';
 const DEFAULT_WS_URL = 'wss://stream.cabalspy.xyz';
-const SDK_VERSION = '0.9.2';
+const SDK_VERSION = '0.10.0';
 
 type QueryValue = string | number | boolean | undefined | null;
 type Query = Record<string, QueryValue>;
@@ -768,6 +768,48 @@ export interface WalletHistoryParams {
   cursor?: string;
 }
 
+/** Wallet types that have swaps and transfers. */
+export type MoveWalletType = 'kol' | 'smart';
+
+export const MOVE_CATEGORIES: readonly MoveCategory[] = ['swap', 'transfer', 'liquidity', 'other'];
+
+interface MovementsBase {
+  blockchain: Chain;
+  /** One category or several. */
+  category: MoveCategory | MoveCategory[];
+  /** Maximum 200. */
+  limit?: number;
+  /** next_cursor from the previous page. */
+  cursor?: string;
+}
+
+export interface WalletMovementsParams extends MovementsBase {
+  address: string;
+}
+
+export interface TokenMovementsParams extends MovementsBase {
+  mint: string;
+  /** Default: kol and smart. */
+  type?: MoveWalletType;
+}
+
+export interface FeedMovementsParams extends MovementsBase {
+  type: MoveWalletType;
+  mint?: string;
+  /** Only the last N seconds or minutes, up to 60 minutes. Leave both out for the newest moves. */
+  seconds?: number;
+  minutes?: number;
+}
+
+function moveQuery(params: MovementsBase & { type?: string }): Query {
+  if (params.type !== undefined) assertChoices(params.type, ['kol', 'smart'], 'type');
+  const category = assertChoices(params.category, MOVE_CATEGORIES, 'category');
+  if (!category) {
+    throw new BadRequestError('category must not be empty', { code: 'missing_parameter', parameter: 'category', allowed: [...MOVE_CATEGORIES] });
+  }
+  return { ...(params as unknown as Record<string, QueryValue>), category };
+}
+
 export interface LeaderboardParams<C extends Chain = Chain> {
   blockchain: C;
   /** Default: kol */
@@ -846,6 +888,24 @@ export class WalletsResource extends Resource {
   historyRaw(params: WalletHistoryParams): Promise<Envelope<unknown>> {
     assertChainType(params.blockchain, params.type);
     return this.client.getRaw('/wallets/history', { ...params });
+  }
+
+  /**
+   * GET /v1/wallets/history with `category` — what one wallet did besides trading.
+   * Swaps, transfers, liquidity and other moves instead of trades, newest first. KOL and smart money wallets.
+   */
+  movements(params: WalletMovementsParams): Promise<MovementsResponse> {
+    return this.movementsRaw(params).then((r) => r.data);
+  }
+
+  /** Like movements(), with pagination (next_cursor) and meta. */
+  movementsRaw(params: WalletMovementsParams): Promise<Envelope<MovementsResponse>> {
+    return this.client.getRaw<MovementsResponse>('/wallets/history', moveQuery(params));
+  }
+
+  /** Follows next_cursor and yields pages. Each page costs 10 credits. */
+  iterateMovements(params: WalletMovementsParams): AsyncGenerator<Envelope<MovementsResponse>, void, void> {
+    return this.client.pages((cursor) => this.movementsRaw({ ...params, cursor: cursor ?? params.cursor }));
   }
 
   /**
@@ -1006,6 +1066,24 @@ export class TokensResource extends Resource {
   iterateTransactions<C extends Chain>(params: TokenTransactionsParams<C>): AsyncGenerator<Envelope<unknown>, void, void> {
     assertChainType(params.blockchain, params.type);
     return this.client.pages((cursor) => this.transactionsRaw({ ...params, cursor: cursor ?? params.cursor }));
+  }
+
+  /**
+   * GET /v1/tokens/transactions with `category` — moves of one token.
+   * Swaps, transfers, liquidity and other moves instead of trades, newest first. KOL and smart money wallets.
+   */
+  movements(params: TokenMovementsParams): Promise<MovementsResponse> {
+    return this.movementsRaw(params).then((r) => r.data);
+  }
+
+  /** Like movements(), with pagination (next_cursor) and meta. */
+  movementsRaw(params: TokenMovementsParams): Promise<Envelope<MovementsResponse>> {
+    return this.client.getRaw<MovementsResponse>('/tokens/transactions', moveQuery(params));
+  }
+
+  /** Follows next_cursor and yields pages. Each page costs 10 credits. */
+  iterateMovements(params: TokenMovementsParams): AsyncGenerator<Envelope<MovementsResponse>, void, void> {
+    return this.client.pages((cursor) => this.movementsRaw({ ...params, cursor: cursor ?? params.cursor }));
   }
 
   /**
@@ -1173,6 +1251,25 @@ export class TransactionsResource extends Resource {
   timerange<C extends Chain>(params: FeedBaseParams<C> & TimeWindow & { limit?: number }): Promise<TransactionsListResponse> {
     assertChainType(params.blockchain, params.type);
     return this.client.get<TransactionsListResponse>('/transactions/timerange', { ...params });
+  }
+
+  /**
+   * GET /v1/transactions/latest (or /timerange with seconds or minutes) with `category`.
+   * Swaps, transfers, liquidity and other moves instead of trades, newest first. KOL and smart money wallets.
+   */
+  movements(params: FeedMovementsParams): Promise<MovementsResponse> {
+    return this.movementsRaw(params).then((r) => r.data);
+  }
+
+  /** Like movements(), with pagination (next_cursor) and meta. */
+  movementsRaw(params: FeedMovementsParams): Promise<Envelope<MovementsResponse>> {
+    const path = params.seconds || params.minutes ? '/transactions/timerange' : '/transactions/latest';
+    return this.client.getRaw<MovementsResponse>(path, moveQuery(params));
+  }
+
+  /** Follows next_cursor and yields pages. Each page costs 10 credits. */
+  iterateMovements(params: FeedMovementsParams): AsyncGenerator<Envelope<MovementsResponse>, void, void> {
+    return this.client.pages((cursor) => this.movementsRaw({ ...params, cursor: cursor ?? params.cursor }));
   }
 
   /** GET /v1/transactions/count — trade count and unique wallets, up to 24 hours. */
@@ -4025,7 +4122,7 @@ export async function verifyWebhookSignature(options: VerifyWebhookSignatureOpti
 //  REALTIME (WEBSOCKET GATEWAY)
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call' | 'deployer' | 'sniper';
+export type StreamName = 'tx' | 'count' | 'signal' | 'bundle' | 'holder' | 'balance' | 'call' | 'deployer' | 'sniper' | 'activity';
 
 export interface GatewayEnvelope<T = unknown> {
   success: boolean;
@@ -4060,6 +4157,20 @@ export interface TxSubscription<C extends Chain = Chain> {
   stream: 'tx';
   blockchain: C;
   type: WalletTypeFor<C>;
+  /** Mint or contract address, or '*' for all. Default: '*' */
+  token?: string;
+}
+
+/**
+ * activity: what wallets do besides trading. Event: wallet_activity, 1 credit each.
+ * 'other' and incoming transfers contain a lot of unwanted tokens, so pick the category you need.
+ */
+export interface ActivitySubscription {
+  stream: 'activity';
+  blockchain: Chain;
+  type: MoveWalletType;
+  /** Default: '*', every category. */
+  category?: MoveCategory | '*';
   /** Mint or contract address, or '*' for all. Default: '*' */
   token?: string;
 }
@@ -4211,6 +4322,7 @@ export interface SniperSubscription {
  */
 export type Subscription =
   | { [C in Chain]: TxSubscription<C> }[Chain]
+  | ActivitySubscription
   | CountSubscription
   | SignalSubscription
   | BundleSubscription
@@ -4457,6 +4569,7 @@ export class CabalSpyRealtime {
     const chain = s.blockchain ?? 'solana';
     const target = s.token ?? s.wallet ?? '*';
     const type = s.type ?? (Array.isArray(s.wallet_types) ? s.wallet_types.join('+') : '');
+    if (sub.stream === 'activity') return `activity:${chain}:${type}:${sub.category ?? '*'}:${target}`;
     return `${sub.stream}:${chain}:${type}:${target}`;
   }
 
@@ -4497,7 +4610,7 @@ export class CabalSpyRealtime {
     this.subs.delete(CabalSpyRealtime.key(normalized));
     // The same subscription may have been made with subscribeChannel().
     const n = normalized as unknown as Record<string, unknown>;
-    const head = [n.stream, n.blockchain ?? 'solana', n.type].filter(Boolean).join('.');
+    const head = [n.stream, n.blockchain ?? 'solana', n.type, n.stream === 'activity' && n.category !== '*' ? n.category : undefined].filter(Boolean).join('.');
     const target = n.token ?? n.wallet;
     if (target && target !== '*') this.channels.delete(`${head}.${target}`);
     else for (const c of [head, `${head}.*`]) this.channels.delete(c);
@@ -4549,6 +4662,18 @@ function assertMcInterval(interval: number | undefined): void {
 
 function validateSubscription(sub: Subscription): void {
   const s = sub as unknown as Record<string, unknown>;
+
+  if (sub.stream === 'activity') {
+    if (!s.blockchain || !s.type) {
+      throw new BadRequestError('The activity stream needs blockchain and type', { code: 'missing_parameter', parameter: s.blockchain ? 'type' : 'blockchain' });
+    }
+    assertChoices(sub.blockchain, CHAINS, 'blockchain');
+    assertChoices(sub.type, ['kol', 'smart'], 'type');
+    if (sub.category !== undefined && sub.category !== '*' && !MOVE_CATEGORIES.includes(sub.category)) {
+      throw new BadRequestError(`Unknown category '${sub.category}'`, { code: 'invalid_parameter', parameter: 'category', allowed: [...MOVE_CATEGORIES, '*'] });
+    }
+    return;
+  }
 
   if (sub.stream === 'bundle') {
     const chain = (s.blockchain as string) ?? 'solana';
@@ -4670,6 +4795,8 @@ function validateSubscription(sub: Subscription): void {
 
 export * from './types';
 import type {
+  MoveCategory,
+  MovementsResponse,
   WalletTrackerResponse, TokenStatsResponse, SignalsResponse, ClusterSignal,
   TransactionsListResponse,
 } from './types';

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.10.0 — 2027-01-01
+
+Swaps, transfers, liquidity moves and trading fees. Nothing is renamed or removed.
+
+New
+- `wallets.movements()`, `tokens.movements()` and `transactions.movements()`, each with `movementsRaw()` and `iterateMovements()`: swaps, transfers, liquidity and other moves of KOL and smart money wallets
+- Stream `activity` with the event `wallet_activity`
+- Trades have `category`, `subcategory`, `paid_with`, `paid_amount`, `network_fee`, `tip`, `platform_fee` and `value_without_fees`. They are null for older trades
+
 ## 0.9.2 — 2027-01-01
 
 Shorter package description. No code changes.

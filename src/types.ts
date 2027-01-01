@@ -359,6 +359,21 @@ export interface FeedTransaction {
   token_amount: number | null;
   price_per_token: number | null;
   price_per_token_usd: number | null;
+  /** 'trade'. This and the next seven fields are null for trades recorded before they were introduced. */
+  category?: 'trade' | null;
+  subcategory?: 'buy' | 'sell' | null;
+  /** What was paid with or paid out: SOL, USDC, a token address, or MIXED. */
+  paid_with?: string | null;
+  /** Amount in the currency of paid_with. */
+  paid_amount?: number | null;
+  /** Network fee the wallet paid (native). */
+  network_fee?: number | null;
+  /** Tip for faster inclusion, for example to Jito (native). */
+  tip?: number | null;
+  /** Fee of the trading bot, terminal or app (native). */
+  platform_fee?: number | null;
+  /** Trade value without tip and platform fee (native). */
+  value_without_fees?: number | null;
   created_at: string;
   profile: WalletProfile;
   holdings_after: HoldingsAfter;
@@ -374,6 +389,67 @@ export interface TransactionsListResponse {
   time_window_seconds?: number;
   /** Present when a requested limit or window was capped. */
   warnings?: string[];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  SWAPS, TRANSFERS, LIQUIDITY  (movements() and the activity stream)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type MoveCategory = 'swap' | 'transfer' | 'liquidity' | 'other';
+
+interface MoveFields {
+  category: MoveCategory;
+  /** Kind of move, for example token_token, money, wrap, in, out, pool, claim, nft. */
+  subcategory: string | null;
+  side: string | null;
+  /** The token; for a swap the one received. Null for the native coin. */
+  mint: string | null;
+  token_symbol: string | null;
+  token_amount: number | null;
+  /** Swap: the token given away. */
+  from_mint: string | null;
+  from_amount: number | null;
+  /** Transfer: the other address. */
+  counterparty: string | null;
+  /** Native currency. Null when the value is not known. */
+  value: number | null;
+  value_usd: number | null;
+  currency: Currency;
+  paid_with: string | null;
+  paid_amount: number | null;
+  network_fee: number | null;
+  tip: number | null;
+  platform_fee: number | null;
+  value_without_fees: number | null;
+}
+
+/** One swap, transfer, liquidity move or other move of a tracked wallet. */
+export interface Movement extends MoveFields {
+  tx_signature: string;
+  created_at: string;
+  profile: WalletProfile;
+}
+
+export interface MovementsResponse {
+  blockchain: Chain;
+  category: MoveCategory[];
+  currency: Currency;
+  count: number;
+  /** Newest first. */
+  movements: Movement[];
+}
+
+/** Event of the activity stream: rt.on('wallet_activity', (msg: WalletActivity) => ...) */
+export interface WalletActivity {
+  success: true;
+  channel: string;
+  event: 'wallet_activity';
+  data: {
+    wallet: string;
+    profile: WalletProfile;
+    activity: MoveFields & { signature: string; slot: number | null; created_at: string | null };
+  };
+  meta: GatewayMeta;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -413,6 +489,21 @@ export interface TxPositionUpdate {
       fee: number;
       fee_native: number | null;
       fee_payer: string;
+      /** 'trade'. This and the next seven fields are null for trades recorded before they were introduced. */
+      category?: 'trade' | null;
+      subcategory?: 'buy' | 'sell' | null;
+      /** What was paid with or paid out: SOL, USDC, a token address, or MIXED. */
+      paid_with?: string | null;
+      /** Amount in the currency of paid_with. */
+      paid_amount?: number | null;
+      /** Network fee the wallet paid (native). */
+      network_fee?: number | null;
+      /** Tip for faster inclusion, for example to Jito (native). */
+      tip?: number | null;
+      /** Fee of the trading bot, terminal or app (native). */
+      platform_fee?: number | null;
+      /** Trade value without tip and platform fee (native). */
+      value_without_fees?: number | null;
     };
     token: {
       mint: string;
