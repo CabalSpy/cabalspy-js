@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2 — 2027-01-01
+
+Shorter package description. No code changes.
+
 ## 0.9.1 — 2027-01-01
 
 New README and package description with every data product and current numbers. No code changes.
